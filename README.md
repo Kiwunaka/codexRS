@@ -81,6 +81,18 @@ contracts. The largest remaining gaps are full Linux Computer Use, scheduled
 tasks, signed installers and updates, complete keyboard/screen-reader coverage,
 per-hunk diff actions, and final visual parity.
 
+### Switching chats in a source build
+
+Leave an existing chat with unsent text or attachments. Find its **Draft**
+badge in the sidebar or chat search and reopen it to continue. Switching back
+does not send anything. If the backend rejects **Send** or **Steer**, the
+message returns to its own chat unless you have edited that draft since.
+
+Drafts live in memory, not in saved chat history. The cache holds up to 20
+inactive drafts and 2 MiB in total, including attachment names and paths, not
+copies of the files. The oldest drafts go first. Closing the app or switching
+accounts clears the cache. Save important work separately before restarting.
+
 ## Native efficiency, without made-up benchmarks
 
 | Design choice | Practical effect |

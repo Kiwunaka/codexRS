@@ -32,7 +32,7 @@ use codex_core::{
     HookSource, HookTrustStatus, ImportHistory, ImportItemFailure, ImportItemSuccess,
     ImportItemType, ImportMigrationItem, ImportProvider, InspectorPane, InstalledAppRuntime,
     IntegratedTerminalShell, KeyboardShortcutPreferences, KeyboardShortcutUpdateTarget, LoadStatus,
-    LocalProjectSummary, MAX_COMPOSER_OPTIONS, MAX_FEEDBACK_DETAILS_BYTES,
+    LocalProjectSummary, MAX_COMPOSER_BYTES, MAX_COMPOSER_OPTIONS, MAX_FEEDBACK_DETAILS_BYTES,
     MAX_FUZZY_FILE_QUERY_BYTES, MAX_GIT_COMMIT_MESSAGE_CHARS, MAX_GIT_PULL_REQUEST_BODY_CHARS,
     MAX_GIT_PULL_REQUEST_TITLE_CHARS, MAX_KEYBOARD_SHORTCUT_ACCELERATOR_BYTES,
     MAX_KEYBOARD_SHORTCUTS_PER_COMMAND, MAX_LOCAL_PROJECT_NAME_BYTES,
@@ -102,7 +102,7 @@ use gpui_component::{
 };
 use markdown::{ParseOptions, mdast::Node};
 
-use crate::backend::{Backend, QueuedAction};
+use crate::backend::{Backend, QueuedAction, rejected_task_submission};
 
 const WINDOW_WIDTH: f32 = 1_278.0;
 const WINDOW_HEIGHT: f32 = 818.0;
@@ -4213,6 +4213,10 @@ impl CommandPaletteView {
         let title = result.task.title.clone();
         let preview = normalized_search_preview(result);
         let updated_at = relative_time(result.task.updated_at);
+        let has_draft = self
+            .workspace
+            .upgrade()
+            .is_some_and(|view| view.read(cx).state.task_has_draft(&task_id));
         let (status_icon, status_color) = task_status_icon(result.task.status, cx);
         h_flex()
             .id(SharedString::from(format!(
@@ -4252,6 +4256,7 @@ impl CommandPaletteView {
                         .child(updated_at),
                 )
             })
+            .when(has_draft, |row| row.child(chat_draft_badge(cx)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_chat(task_id.clone(), window, cx);
             }))
@@ -4887,6 +4892,33 @@ fn connection_send_failure(error: &str) -> (Action, bool) {
     )
 }
 
+fn rejected_backend_effect_action(effect: Effect, message: &str) -> (Action, bool) {
+    let action = match effect {
+        Effect::ConnectAppServer => return connection_send_failure(message),
+        Effect::ForkTaskIntoWorktree { request_id, .. } => {
+            Action::PendingWorktreeForkCreationFailed {
+                request_id,
+                message: message.to_owned(),
+            }
+        }
+        Effect::RetryPendingWorktreeFork { request_id, .. } => {
+            Action::PendingWorktreeForkConversationFailed {
+                request_id,
+                message: message.to_owned(),
+            }
+        }
+        Effect::CancelPendingWorktreeFork { request_id } => {
+            Action::PendingWorktreeForkCancelFailed {
+                request_id,
+                message: format!("Could not cancel worktree: {message}"),
+            }
+        }
+        effect => rejected_task_submission(effect, message)
+            .unwrap_or_else(|| Action::SetStatus(message.to_owned())),
+    };
+    (action, false)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserInputAutoResolutionState {
     WaitingForInactivity,
@@ -4898,6 +4930,23 @@ enum UserInputAutoResolutionState {
 struct ComposerFileQuery {
     range: Range<usize>,
     query: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ComposerProjectPicker {
+    Slash,
+    Shortcut,
+    Mention(Range<usize>),
+}
+
+impl ComposerProjectPicker {
+    fn workspace_action(&self, state: &AppState, path: PathBuf) -> Action {
+        if state.selected_task_id.is_none() && *self != Self::Slash {
+            Action::SelectComposerWorkspace(path)
+        } else {
+            Action::SelectWorkspace(path)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4929,6 +4978,77 @@ struct ComposerCatalogMention {
     title: String,
     description: String,
     kind: ComposerCatalogMentionKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposerInputUpdate {
+    Preserve,
+    Restore,
+    Reset,
+}
+
+fn reduce_workspace_action(
+    state: &mut AppState,
+    action: Action,
+) -> (Vec<Effect>, ComposerInputUpdate) {
+    let selection = state.task_selection_generation;
+    // Two new chats have no task ID, even when they belong to different projects.
+    // SelectComposerWorkspace intentionally keeps the current draft.
+    let reset_generation = matches!(
+        &action,
+        Action::BeginNewChat
+            | Action::BeginProjectlessChat
+            | Action::SelectWorkspace(_)
+            | Action::UseGitWorktree(_)
+            | Action::RuntimeResolved { .. }
+            | Action::AccountLoggedOut
+            | Action::AccountLoaded { .. }
+            | Action::AccountBedrockLoginAccepted
+            | Action::AccountLoginCompleted { .. }
+    )
+    .then_some(state.composer_draft_generation);
+    let restore_text = matches!(
+        &action,
+        Action::ComposerSubmissionFailed { .. }
+            | Action::TaskComposerSubmissionFinished {
+                failure: Some(_),
+                ..
+            }
+            | Action::GoalAttachmentStartFailed { .. }
+            | Action::SafetyBufferedRetryFailed { .. }
+    )
+    .then(|| state.composer.clone());
+    let effects = reduce(state, action);
+    let update = if selection != state.task_selection_generation
+        || reset_generation.is_some_and(|generation| generation != state.composer_draft_generation)
+    {
+        ComposerInputUpdate::Reset
+    } else if restore_text.is_some_and(|text| text != state.composer) {
+        ComposerInputUpdate::Restore
+    } else {
+        ComposerInputUpdate::Preserve
+    };
+    (effects, update)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ComposerPromptTarget {
+    selection: u64,
+    draft: u64,
+    workspace: Option<PathBuf>,
+    has_content: bool,
+}
+
+impl ComposerPromptTarget {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            selection: state.task_selection_generation,
+            draft: state.composer_draft_generation,
+            workspace: state.new_chat_cwd.clone(),
+            // Some submission paths clear the input without advancing the generation.
+            has_content: !state.composer.is_empty() || !state.composer_attachments.is_empty(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5075,8 +5195,7 @@ struct WorkspaceView {
     composer_file_search_selected: usize,
     composer_file_search_dismissed_query: Option<String>,
     composer_mcp_status_open: bool,
-    composer_project_picker_open: bool,
-    composer_project_picker_restore: Option<String>,
+    composer_project_picker: Option<ComposerProjectPicker>,
     composer_fork_picker_open: bool,
     composer_review_submenu_open: bool,
     composer_review_submitting: bool,
@@ -5433,8 +5552,8 @@ impl WorkspaceView {
             cx.subscribe_in(
                 &composer,
                 window,
-                |this, input, event: &InputEvent, window, cx| match event {
-                    InputEvent::Change => {
+                |this, input, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
                         let (value, cursor) = {
                             let input = input.read(cx);
                             (input.value().to_string(), input.cursor())
@@ -5442,9 +5561,10 @@ impl WorkspaceView {
                         if value.trim() != "/mcp" {
                             this.composer_mcp_status_open = false;
                         }
-                        if value.trim() != "/project" {
-                            this.composer_project_picker_open = false;
-                            this.composer_project_picker_restore = None;
+                        if !value.is_empty()
+                            || this.composer_project_picker != Some(ComposerProjectPicker::Slash)
+                        {
+                            this.composer_project_picker = None;
                         }
                         if value.trim() != "/fork" {
                             this.composer_fork_picker_open = false;
@@ -5462,10 +5582,6 @@ impl WorkspaceView {
                         this.dispatch(Action::ComposerChanged(value), cx);
                         this.dispatch(Action::ComposerFileSearchChanged(query), cx);
                     }
-                    InputEvent::PressEnter { secondary: true } => {
-                        this.submit(window, cx);
-                    }
-                    _ => {}
                 },
             ),
             cx.subscribe(&message_edit, |this, _, event: &InputEvent, cx| {
@@ -6164,8 +6280,7 @@ impl WorkspaceView {
             composer_file_search_selected: 0,
             composer_file_search_dismissed_query: None,
             composer_mcp_status_open: false,
-            composer_project_picker_open: false,
-            composer_project_picker_restore: None,
+            composer_project_picker: None,
             composer_fork_picker_open: false,
             composer_review_submenu_open: false,
             composer_review_submitting: false,
@@ -6745,15 +6860,28 @@ impl WorkspaceView {
         });
     }
 
-    fn sync_composer_input_in_window(&self, cx: &mut Context<Self>) {
+    fn sync_composer_input_in_window(&self, reset_history: bool, cx: &mut Context<Self>) {
+        // A click or a shortcut already holds this window. GPUI cannot re-enter it
+        // via update_window until that handler has returned.
         let handle = self.window_handle;
-        let composer = self.composer.clone();
-        let value = self.state.composer.clone();
-        let _ = cx.update_window(handle, move |_, window, cx| {
-            composer.update(cx, |input, cx| {
-                if input.value() != value.as_str() {
-                    input.set_value(value.clone(), window, cx);
-                }
+        let view = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(view) = view.upgrade() else {
+                return;
+            };
+            let _ = cx.update_window(handle, move |_, window, cx| {
+                let this = view.read(cx);
+                let composer = this.composer.clone();
+                let value = this.state.composer.clone();
+                composer.update(cx, |input, cx| {
+                    if input.value() != value.as_str() {
+                        input.set_value(value, window, cx);
+                    }
+                    if reset_history {
+                        // An undo item belongs to one chat just like its text and attachments.
+                        input.clear_history();
+                    }
+                });
             });
         });
     }
@@ -6934,12 +7062,6 @@ impl WorkspaceView {
                 | Action::RetryPendingWorktreeFork { .. }
                 | Action::DismissPendingWorktreeFork { .. }
         );
-        let may_restore_composer = matches!(
-            &action,
-            Action::ComposerSubmissionFailed { .. }
-                | Action::GoalAttachmentStartFailed { .. }
-                | Action::SafetyBufferedRetryFailed { .. }
-        );
         match &action {
             Action::ShowInspector(InspectorPane::Terminal) | Action::ToggleReviewPanel => {
                 self.responsive_inspector_restore = None;
@@ -6960,21 +7082,15 @@ impl WorkspaceView {
             _ => {}
         }
         let previous_location = NavigationLocation::from_state(&self.state);
-        let previous_selected_task_id = self.state.selected_task_id.clone();
-        let previous_composer = self.state.composer.clone();
-        let effects = reduce(&mut self.state, action);
-        let selected_task_changed = previous_selected_task_id != self.state.selected_task_id;
-        if selected_task_changed
-            || (may_restore_composer && previous_composer != self.state.composer)
-        {
-            self.sync_composer_input_in_window(cx);
+        let (effects, composer_update) = reduce_workspace_action(&mut self.state, action);
+        if composer_update != ComposerInputUpdate::Preserve {
+            self.sync_composer_input_in_window(composer_update == ComposerInputUpdate::Reset, cx);
         }
-        if selected_task_changed {
+        if composer_update == ComposerInputUpdate::Reset {
             self.composer_file_search_selected = 0;
             self.composer_file_search_dismissed_query = None;
             self.composer_mcp_status_open = false;
-            self.composer_project_picker_open = false;
-            self.composer_project_picker_restore = None;
+            self.composer_project_picker = None;
             self.composer_fork_picker_open = false;
             self.composer_review_submenu_open = false;
             self.composer_review_submitting = false;
@@ -7033,44 +7149,19 @@ impl WorkspaceView {
             self.sync_browser_address_in_window(cx);
         }
         for effect in effects {
-            let connection_effect = matches!(&effect, Effect::ConnectAppServer);
-            let pending_worktree_failure = match &effect {
-                Effect::ForkTaskIntoWorktree { request_id, .. } => Some((*request_id, 0_u8)),
-                Effect::RetryPendingWorktreeFork { request_id, .. } => Some((*request_id, 1_u8)),
-                Effect::CancelPendingWorktreeFork { request_id } => Some((*request_id, 2_u8)),
-                _ => None,
+            let result = match self.backend.as_ref() {
+                Some(backend) => backend.send(effect),
+                None => Err(("backend is unavailable", Box::new(effect))),
             };
-            let result = self
-                .backend
-                .as_ref()
-                .ok_or("backend is unavailable")
-                .and_then(|backend| backend.send(effect));
-            if let Err(error) = result {
-                let (action, discard_backend) = if connection_effect {
-                    connection_send_failure(error)
-                } else {
-                    let action = match pending_worktree_failure {
-                        Some((request_id, 0)) => Action::PendingWorktreeForkCreationFailed {
-                            request_id,
-                            message: error.to_owned(),
-                        },
-                        Some((request_id, 1)) => Action::PendingWorktreeForkConversationFailed {
-                            request_id,
-                            message: error.to_owned(),
-                        },
-                        Some((request_id, 2)) => Action::PendingWorktreeForkCancelFailed {
-                            request_id,
-                            message: format!("Could not cancel worktree: {error}"),
-                        },
-                        Some(_) => unreachable!("worktree effect kind is bounded"),
-                        None => Action::SetStatus(error.to_owned()),
-                    };
-                    (action, false)
-                };
+            if let Err((error, rejected)) = result {
+                let (action, discard_backend) = rejected_backend_effect_action(*rejected, error);
                 if discard_backend {
                     self.backend = None;
                 }
-                let _ = reduce(&mut self.state, action);
+                let (_, update) = reduce_workspace_action(&mut self.state, action);
+                if update != ComposerInputUpdate::Preserve {
+                    self.sync_composer_input_in_window(update == ComposerInputUpdate::Reset, cx);
+                }
             }
         }
         self.maybe_open_model_availability_nux(cx);
@@ -7363,35 +7454,21 @@ impl WorkspaceView {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.composer.read(cx).value().to_string();
-        let trimmed = value.trim().to_owned();
-        let service_tier_command = self
-            .state
-            .composer_controls
-            .selected_model
-            .as_deref()
-            .and_then(|selected| {
-                self.state
-                    .composer_controls
-                    .models
-                    .iter()
-                    .find(|model| model.id == selected)
-            })
-            .and_then(|model| {
-                composer_service_tier_command_for_query(&trimmed, &model.service_tiers)
-            });
-        let skill_command =
-            composer_skill_command_for_query(&trimmed, &self.state.marketplace.skills);
-        let value = service_tier_command.or(skill_command).unwrap_or_else(|| {
-            composer_slash_command_for_prefix(
-                &trimmed,
-                self.state.selected_task_id.is_some(),
-                self.init_slash_command_available(),
-                self.has_local_workspace(),
-                self.state.personalization.memory_available,
-            )
-            .map_or(value, str::to_owned)
-        });
+        if self.composer_project_picker.is_some() {
+            return;
+        }
+        let input = self.composer.read(cx).value();
+        let Some(value) = composer_submission_value(
+            &input,
+            &self.state,
+            self.init_slash_command_available(),
+            self.has_local_workspace(),
+        ) else {
+            // ComposerChanged reports the byte limit but retains the last valid draft.
+            // Never follow a rejected edit with a submission of that earlier text.
+            self.dispatch(Action::ComposerChanged(input.to_string()), cx);
+            return;
+        };
         if self.execute_composer_slash_command(value.trim(), window, cx) {
             return;
         }
@@ -7475,7 +7552,7 @@ impl WorkspaceView {
             return true;
         }
         if command == "/project" {
-            self.open_project_slash_picker(window, cx);
+            self.show_project_picker(ComposerProjectPicker::Slash, window, cx);
             return true;
         }
         if command == "/memories" && !self.state.personalization.memory_available {
@@ -7569,7 +7646,7 @@ impl WorkspaceView {
 
     fn open_composer_review_submenu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_mcp_status_open = false;
-        self.composer_project_picker_open = false;
+        self.composer_project_picker = None;
         self.composer_fork_picker_open = false;
         self.composer_status_open = false;
         self.composer_status_session_copied = false;
@@ -7631,7 +7708,7 @@ impl WorkspaceView {
 
     fn open_mcp_slash_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_fork_picker_open = false;
-        self.composer_project_picker_open = false;
+        self.composer_project_picker = None;
         self.composer_status_open = false;
         self.composer_status_session_copied = false;
         self.composer.update(cx, |input, cx| {
@@ -7646,43 +7723,50 @@ impl WorkspaceView {
         self.sync_composer_placeholder(window, cx);
     }
 
-    fn open_project_slash_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer_project_picker_restore = None;
-        self.show_project_picker(window, cx);
-    }
-
     fn open_composer_project_picker_shortcut(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.composer_shortcuts_available() || self.state.selected_task_id.is_some() {
-            return;
+        if self.composer_shortcuts_available() && self.state.selected_task_id.is_none() {
+            self.show_project_picker(ComposerProjectPicker::Shortcut, window, cx);
         }
-        self.composer_project_picker_restore = Some(self.state.composer.clone());
-        self.show_project_picker(window, cx);
     }
 
-    fn show_project_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_project_picker(
+        &mut self,
+        source: ComposerProjectPicker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.composer_project_picker.is_some()
+            || self.composer.read(cx).text().len() > MAX_COMPOSER_BYTES
+        {
+            return;
+        }
         self.composer_fork_picker_open = false;
         self.composer_mcp_status_open = false;
         self.composer_status_open = false;
         self.composer_status_session_copied = false;
-        self.composer.update(cx, |input, cx| {
-            input.set_value("/project", window, cx);
-            input.focus(window, cx);
-        });
-        self.dispatch(Action::ComposerChanged("/project".to_owned()), cx);
+        // Consume a slash invocation when it opens the menu. The menu itself is
+        // an overlay; don't snapshot its command as an unsent chat draft.
+        if source == ComposerProjectPicker::Slash {
+            self.composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.dispatch(Action::ComposerChanged(String::new()), cx);
+        }
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
+        self.composer_project_picker = Some(source);
         self.dispatch(Action::ComposerFileSearchChanged(None), cx);
         self.composer_file_search_selected = 0;
         self.composer_file_search_dismissed_query = None;
-        self.composer_project_picker_open = true;
         self.sync_composer_placeholder(window, cx);
     }
 
     fn open_fork_slash_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_mcp_status_open = false;
-        self.composer_project_picker_open = false;
+        self.composer_project_picker = None;
         self.composer_status_open = false;
         self.composer_status_session_copied = false;
         self.composer.update(cx, |input, cx| {
@@ -7731,21 +7815,22 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.composer_project_picker_open = false;
-        let restored_draft = self.composer_project_picker_restore.take();
-        let composer_value = restored_draft.clone().unwrap_or_default();
-        let position = input_position_for_offset(&composer_value, composer_value.len());
-        self.composer.update(cx, |input, cx| {
-            input.set_value(composer_value.clone(), window, cx);
-            input.set_cursor_position(position, window, cx);
-            input.focus(window, cx);
-        });
-        if restored_draft.is_some() {
-            self.dispatch(Action::ComposerChanged(composer_value), cx);
-            self.dispatch(Action::SelectComposerWorkspace(path), cx);
-        } else {
-            self.dispatch(Action::SelectWorkspace(path), cx);
+        let Some(picker) = self.composer_project_picker.take() else {
+            return;
+        };
+        let action = picker.workspace_action(&self.state, path);
+        if let ComposerProjectPicker::Mention(range) = picker {
+            let (value, cursor) = replace_composer_file_query(&self.state.composer, &range, "");
+            let position = input_position_for_offset(&value, cursor);
+            self.composer.update(cx, |input, cx| {
+                input.set_value(value.clone(), window, cx);
+                input.set_cursor_position(position, window, cx);
+            });
+            self.dispatch(Action::ComposerChanged(value), cx);
         }
+        self.dispatch(action, cx);
+        self.composer
+            .update(cx, |input, cx| input.focus(window, cx));
         self.close_narrow_sidebar();
         self.sync_composer_placeholder(window, cx);
     }
@@ -7753,7 +7838,7 @@ impl WorkspaceView {
     fn open_composer_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composer_fork_picker_open = false;
         self.composer_mcp_status_open = false;
-        self.composer_project_picker_open = false;
+        self.composer_project_picker = None;
         self.composer_status_open = true;
         self.composer_status_session_copied = false;
         self.composer.update(cx, |input, cx| {
@@ -7836,18 +7921,12 @@ impl WorkspaceView {
     }
 
     fn begin_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
         self.dispatch(Action::BeginNewChat, cx);
         self.close_narrow_sidebar();
         self.sync_composer_placeholder(window, cx);
     }
 
     fn begin_projectless_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-        });
         self.dispatch(Action::BeginProjectlessChat, cx);
         self.close_narrow_sidebar();
         self.sync_composer_placeholder(window, cx);
@@ -8706,26 +8785,36 @@ impl WorkspaceView {
     }
 
     fn prompt_for_workspace(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Select Project Root".into()),
-        });
+        self.prompt_for_draft_paths(
+            PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Select Project Root".into()),
+            },
+            |paths| paths.into_iter().next().map(Action::SelectWorkspace),
+            cx,
+        );
+    }
+
+    fn prompt_for_draft_paths(
+        &mut self,
+        options: PathPromptOptions,
+        selection: impl FnOnce(Vec<PathBuf>) -> Option<Action> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let target = ComposerPromptTarget::from_state(&self.state);
+        let receiver = cx.prompt_for_paths(options);
         cx.spawn(async move |view, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
                 return;
             };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let _ = cx.update(|cx| {
-                let Some(view) = view.upgrade() else {
-                    return;
-                };
-                view.update(cx, |this, cx| {
-                    this.dispatch(Action::SelectWorkspace(path), cx);
-                });
+            let _ = view.update(cx, |this, cx| {
+                if target == ComposerPromptTarget::from_state(&this.state)
+                    && let Some(action) = selection(paths)
+                {
+                    this.dispatch(action, cx);
+                }
             });
         })
         .detach();
@@ -9027,60 +9116,36 @@ impl WorkspaceView {
     }
 
     fn prompt_for_composer_paths(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("Attach".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
-                return;
-            };
-            let _ = cx.update(|cx| {
-                let Some(view) = view.upgrade() else {
-                    return;
-                };
-                view.update(cx, |this, cx| {
-                    this.dispatch(Action::AddComposerAttachments(paths), cx);
-                });
-            });
-        })
-        .detach();
+        self.prompt_for_draft_paths(
+            PathPromptOptions {
+                files: true,
+                directories: true,
+                multiple: true,
+                prompt: Some("Attach".into()),
+            },
+            |paths| Some(Action::AddComposerAttachments(paths)),
+            cx,
+        );
     }
 
     fn prompt_for_composer_photos(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Select photos".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
-                return;
-            };
-            let photos = paths
-                .into_iter()
-                .filter(|path| is_stable_composer_photo(path))
-                .collect::<Vec<_>>();
-            let _ = cx.update(|cx| {
-                let Some(view) = view.upgrade() else {
-                    return;
-                };
-                view.update(cx, |this, cx| {
-                    if photos.is_empty() {
-                        this.dispatch(
-                            Action::SetStatus("Select a PNG, JPEG, GIF, or WebP image.".to_owned()),
-                            cx,
-                        );
-                    } else {
-                        this.dispatch(Action::AddComposerAttachments(photos), cx);
-                    }
-                });
-            });
-        })
-        .detach();
+        self.prompt_for_draft_paths(
+            PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Select photos".into()),
+            },
+            |mut paths| {
+                paths.retain(|path| is_stable_composer_photo(path));
+                Some(if paths.is_empty() {
+                    Action::SetStatus("Select a PNG, JPEG, GIF, or WebP image.".to_owned())
+                } else {
+                    Action::AddComposerAttachments(paths)
+                })
+            },
+            cx,
+        );
     }
 
     fn edit_goal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -13525,6 +13590,7 @@ impl WorkspaceView {
             .any(|pinned_task_id| pinned_task_id == &task.id);
         let worktree_fork_queue_full = worktree_fork_queue_full(&self.state);
         let (status_icon, status_color) = task_status_icon(task.status, cx);
+        let has_draft = self.state.task_has_draft(&task.id);
         let updated_at = relative_time(task.updated_at);
         let forked = task.forked_from_id.is_some();
 
@@ -13556,6 +13622,7 @@ impl WorkspaceView {
                     .items_center()
                     .child(Icon::new(status_icon).xsmall().text_color(status_color))
                     .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
+                    .when(has_draft, |row| row.child(chat_draft_badge(cx)))
                     .when(forked, |row| {
                         row.child(
                             Icon::new(IconName::ExternalLink)
@@ -21682,6 +21749,9 @@ impl WorkspaceView {
 
     fn active_composer_file_query(&self, cx: &App) -> Option<ComposerFileQuery> {
         let input = self.composer.read(cx);
+        if self.composer_project_picker.is_some() || input.text().len() > MAX_COMPOSER_BYTES {
+            return None;
+        }
         let query = composer_file_query(&input.value(), input.cursor())?;
         if self.composer_file_search_dismissed_query.as_deref() == Some(query.query.as_str()) {
             None
@@ -21701,6 +21771,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The multiline input inserts a newline (or replaces the selection) before
+        // emitting PressEnter. Submit the untouched text in the key interceptor.
+        if is_composer_submit_key(keystroke) {
+            self.submit_composer_shortcut(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         let key = keystroke.key.to_ascii_lowercase();
         if self.composer_status_open
             && matches!(key.as_str(), "escape")
@@ -21762,23 +21839,21 @@ impl WorkspaceView {
             cx.stop_propagation();
             return;
         }
-        if self.composer_project_picker_open
-            && matches!(key.as_str(), "escape")
+        if matches!(key.as_str(), "escape")
             && !keystroke.modifiers.secondary()
             && !keystroke.modifiers.alt
             && !keystroke.modifiers.function
+            && let Some(picker) = self.composer_project_picker.take()
         {
-            self.composer_project_picker_open = false;
-            let composer_value = self
-                .composer_project_picker_restore
-                .take()
-                .unwrap_or_else(|| "/".to_owned());
-            let position = input_position_for_offset(&composer_value, composer_value.len());
-            self.composer.update(cx, |input, cx| {
-                input.set_value(composer_value.clone(), window, cx);
-                input.set_cursor_position(position, window, cx);
-            });
-            self.dispatch(Action::ComposerChanged(composer_value), cx);
+            if picker == ComposerProjectPicker::Slash {
+                self.composer.update(cx, |input, cx| {
+                    input.set_value("/", window, cx);
+                    input.set_cursor_position(input_position_for_offset("/", 1), window, cx);
+                });
+                self.dispatch(Action::ComposerChanged("/".to_owned()), cx);
+            } else {
+                self.restore_composer_file_search(cx);
+            }
             cx.stop_propagation();
             return;
         }
@@ -21885,7 +21960,7 @@ impl WorkspaceView {
             composer_at_skill_commands(&query.query, &self.state.marketplace.skills);
         let mut result_index = if project_command_count > 0 {
             if index == 0 {
-                self.open_project_slash_picker(window, cx);
+                self.show_project_picker(ComposerProjectPicker::Mention(query.range), window, cx);
                 return;
             }
             index - 1
@@ -22125,7 +22200,15 @@ impl WorkspaceView {
                         .text_color(cx.theme().muted_foreground),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_project_slash_picker(window, cx);
+                    if let Some(query) = this.active_composer_file_query(cx)
+                        && project_trigger_matches(&query.query)
+                    {
+                        this.show_project_picker(
+                            ComposerProjectPicker::Mention(query.range),
+                            window,
+                            cx,
+                        );
+                    }
                 }))
                 .into_any_element()
         });
@@ -22461,10 +22544,17 @@ impl WorkspaceView {
             } else {
                 (165.0, 165.0, 125.0, 110.0)
             };
+        let oversized = self.composer.read(cx).text().len() > MAX_COMPOSER_BYTES;
+        let composer_text = if oversized {
+            ""
+        } else if self.composer_project_picker.is_some() {
+            "/project"
+        } else {
+            self.state.composer.trim()
+        };
         let has_input =
-            !self.state.composer.trim().is_empty() || !self.state.composer_attachments.is_empty();
+            oversized || !composer_text.is_empty() || !self.state.composer_attachments.is_empty();
         let has_model_items = !self.synced_model_items.is_empty();
-        let composer_text = self.state.composer.trim();
         let shell_command = composer_text.strip_prefix("/shell").filter(|command| {
             command.is_empty()
                 || command
@@ -22491,6 +22581,8 @@ impl WorkspaceView {
                             == Some(pending.source_task_id.as_str())
                 });
         let can_submit = has_input
+            && self.composer_project_picker.is_none()
+            && !oversized
             && self.state.composer_error.is_none()
             && thread_runtime_ready
             && !active_review
@@ -22528,6 +22620,8 @@ impl WorkspaceView {
             .preferences(self.state.selected_task_id.as_deref(), memory_defaults);
         let plan_mode = self.state.composer_controls.plan_mode;
         let goal_mode = self.state.composer_controls.goal_mode;
+        let waiting_for_stop =
+            composer_steer_waits_for_stop(active_timeline, composer_text, goal_mode);
         let model_description = self
             .state
             .composer_controls
@@ -22621,7 +22715,7 @@ impl WorkspaceView {
                 .is_some_and(u8::is_ascii_whitespace);
         let show_status_command = !composer_text.is_empty() && "/status".starts_with(composer_text);
         let show_mcp_status = self.composer_mcp_status_open && composer_text == "/mcp";
-        let show_project_picker = self.composer_project_picker_open && composer_text == "/project";
+        let show_project_picker = self.composer_project_picker.is_some();
         let show_fork_picker = self.composer_fork_picker_open && composer_text == "/fork";
         let review_error =
             self.state.selected_task_id.as_deref().and_then(|task_id| {
@@ -23209,7 +23303,7 @@ impl WorkspaceView {
                                     .child(if active_turn && !has_input {
                                         Button::new("stop-turn")
                                             .icon(IconName::Close)
-                                            .tooltip("Stop")
+                                            .tooltip(if interrupt_pending { "Stopping…" } else { "Stop" })
                                             .primary()
                                             .w(px(36.0))
                                             .h(px(36.0))
@@ -23221,8 +23315,12 @@ impl WorkspaceView {
                                     } else {
                                          Button::new("send")
                                              .icon(IconName::ArrowUp)
-                                             .tooltip(if shell_command_mode {
+                                             .tooltip(if waiting_for_stop {
+                                                 "Wait for the turn to stop"
+                                             } else if shell_command_mode {
                                                  "Run shell command"
+                                             } else if goal_mode {
+                                                 "Set goal"
                                              } else if active_turn {
                                                  "Steer"
                                              } else {
@@ -23232,7 +23330,7 @@ impl WorkspaceView {
                                             .w(px(36.0))
                                             .h(px(36.0))
                                             .rounded(px(18.0))
-                                            .disabled(!can_submit)
+                                            .disabled(!can_submit || waiting_for_stop)
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.submit(window, cx);
                                             }))
@@ -42074,6 +42172,22 @@ fn background_completion_notification_transition(
     current.is_some_and(|task_id| previous != Some(task_id))
 }
 
+fn chat_draft_badge(cx: &App) -> AnyElement {
+    div()
+        .id("chat-draft")
+        .flex_none()
+        .px_1p5()
+        .rounded_sm()
+        .bg(cx.theme().secondary)
+        .text_xs()
+        .text_color(cx.theme().foreground)
+        .tooltip(|window, cx| {
+            Tooltip::new("Unsent draft. Kept for this session only.").build(window, cx)
+        })
+        .child("Draft")
+        .into_any_element()
+}
+
 fn task_status_icon(status: TaskRunStatus, cx: &App) -> (IconName, gpui::Hsla) {
     match status {
         TaskRunStatus::Idle => (IconName::LoaderCircle, cx.theme().muted_foreground),
@@ -43902,6 +44016,57 @@ fn timeline_style(kind: TimelineKind, cx: &App) -> (&'static str, gpui::Hsla, gp
             cx.theme().warning.opacity(0.08),
         ),
     }
+}
+
+fn composer_steer_waits_for_stop(
+    timeline: Option<&codex_core::TimelineState>,
+    text: &str,
+    goal_mode: bool,
+) -> bool {
+    // Slash commands and Goal have their own handlers. Only a regular message
+    // would steer the turn that the user has just asked to stop.
+    !goal_mode
+        && !text.starts_with('/')
+        && timeline
+            .is_some_and(|timeline| timeline.active_turn_id.is_some() && timeline.interrupt_pending)
+}
+
+fn is_composer_submit_key(keystroke: &Keystroke) -> bool {
+    keystroke.modifiers.secondary()
+        && keystroke.modifiers.number_of_modifiers() == 1
+        && matches!(keystroke.key.as_str(), "enter" | "return")
+}
+
+fn composer_submission_value(
+    input: &str,
+    state: &AppState,
+    init_available: bool,
+    has_workspace: bool,
+) -> Option<String> {
+    if input.len() > MAX_COMPOSER_BYTES {
+        return None;
+    }
+    let trimmed = input.trim();
+    let controls = &state.composer_controls;
+    let service_tier_command = controls
+        .selected_model
+        .as_deref()
+        .and_then(|selected| controls.models.iter().find(|model| model.id == selected))
+        .and_then(|model| composer_service_tier_command_for_query(trimmed, &model.service_tiers));
+    let value = service_tier_command
+        .or_else(|| composer_skill_command_for_query(trimmed, &state.marketplace.skills))
+        .unwrap_or_else(|| {
+            composer_slash_command_for_prefix(
+                trimmed,
+                state.selected_task_id.is_some(),
+                init_available,
+                has_workspace,
+                state.personalization.memory_available,
+            )
+            .unwrap_or(input)
+            .to_owned()
+        });
+    Some(value)
 }
 
 fn composer_slash_command_for_prefix(
@@ -47000,6 +47165,275 @@ mod tests {
         assert_eq!(composer_file_search_max_height(480.0), 160.0);
         assert_eq!(composer_file_search_max_height(600.0), 200.0);
         assert_eq!(composer_file_search_max_height(820.0), 360.0);
+    }
+
+    #[test]
+    fn pending_stop_disables_steering_only_until_the_turn_finishes() {
+        use super::composer_steer_waits_for_stop;
+
+        let mut timeline = codex_core::TimelineState::default();
+        timeline.active_turn_id = Some("turn".to_owned());
+        assert!(!composer_steer_waits_for_stop(
+            Some(&timeline),
+            "text",
+            false
+        ));
+        timeline.interrupt_pending = true;
+        assert!(composer_steer_waits_for_stop(
+            Some(&timeline),
+            "text",
+            false
+        ));
+        assert!(composer_steer_waits_for_stop(Some(&timeline), "", false));
+        assert!(!composer_steer_waits_for_stop(
+            Some(&timeline),
+            "/new",
+            false
+        ));
+        assert!(!composer_steer_waits_for_stop(
+            Some(&timeline),
+            "goal",
+            true
+        ));
+        timeline.active_turn_id = None;
+        assert!(!composer_steer_waits_for_stop(
+            Some(&timeline),
+            "text",
+            false
+        ));
+    }
+
+    #[test]
+    fn project_picker_retargets_only_a_new_draft_and_never_carries_a_chat_to_another_project() {
+        use super::ComposerProjectPicker;
+        use codex_core::{Action, reduce};
+
+        let mut state = AppState::default();
+        let path = if cfg!(windows) {
+            PathBuf::from(r"C:\project")
+        } else {
+            PathBuf::from("/project")
+        };
+        state.composer_controls.plan_mode = true;
+        reduce(
+            &mut state,
+            Action::ComposerChanged("проверить @pro текст".to_owned()),
+        );
+        let shortcut = ComposerProjectPicker::Shortcut;
+        for _ in 0..2 {
+            let action = shortcut.workspace_action(&state, path.clone());
+            reduce(&mut state, action);
+        }
+        assert_eq!(state.composer, "проверить @pro текст");
+        assert!(state.composer_controls.plan_mode);
+        let mention = ComposerProjectPicker::Mention("проверить ".len().."проверить @pro".len());
+        assert!(matches!(
+            mention.workspace_action(&state, path.clone()),
+            Action::SelectComposerWorkspace(selected) if selected == path
+        ));
+        assert!(matches!(
+            ComposerProjectPicker::Slash.workspace_action(&state, path.clone()),
+            Action::SelectWorkspace(_)
+        ));
+        reduce(&mut state, Action::SelectTask("a".to_owned()));
+        assert!(matches!(
+            mention.workspace_action(&state, path),
+            Action::SelectWorkspace(_)
+        ));
+    }
+
+    #[test]
+    fn new_chat_project_switch_resets_the_editor_but_retargeting_keeps_the_draft() {
+        use super::{ComposerInputUpdate, reduce_workspace_action};
+        use codex_core::{Action, reduce};
+
+        let mut state = AppState::default();
+        let root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+        reduce(&mut state, Action::SelectWorkspace(root.join("alpha")));
+        reduce(&mut state, Action::ComposerChanged("draft".to_owned()));
+        for action in [
+            Action::SelectWorkspace(PathBuf::from("invalid")),
+            Action::SelectComposerWorkspace(root.join("beta")),
+        ] {
+            let (_, update) = reduce_workspace_action(&mut state, action);
+            assert_eq!(update, ComposerInputUpdate::Preserve);
+            assert_eq!(state.composer, "draft");
+        }
+        let (_, update) =
+            reduce_workspace_action(&mut state, Action::SelectWorkspace(root.join("alpha")));
+        assert_eq!(update, ComposerInputUpdate::Reset);
+        assert!(state.selected_task_id.is_none());
+        assert!(state.composer.is_empty());
+    }
+
+    #[test]
+    fn switching_chats_restores_only_the_target_draft_without_sending_it() {
+        use super::{ComposerInputUpdate, reduce_workspace_action};
+        use codex_core::{Action, Effect};
+
+        let root = if cfg!(windows) {
+            Path::new(r"C:\")
+        } else {
+            Path::new("/")
+        };
+        let workspace = root.join("sample-workspace");
+        let cwd = workspace.to_string_lossy();
+        let mut state = AppState {
+            tasks: vec![task("a", &cwd), task("b", &cwd)],
+            ..Default::default()
+        };
+        let file = workspace.join("notes.md");
+        reduce_workspace_action(&mut state, Action::SelectTask("a".to_owned()));
+        reduce_workspace_action(&mut state, Action::ComposerChanged("draft A".to_owned()));
+        reduce_workspace_action(
+            &mut state,
+            Action::AddComposerAttachments(vec![file.clone()]),
+        );
+        let (_, update) = reduce_workspace_action(&mut state, Action::SelectTask("b".to_owned()));
+        assert_eq!(update, ComposerInputUpdate::Reset);
+        assert!(state.composer.is_empty());
+        assert!(state.composer_attachments.is_empty());
+        assert!(state.task_has_draft("a"));
+        assert!(!state.task_has_draft("b"));
+
+        reduce_workspace_action(&mut state, Action::ComposerChanged("draft B".to_owned()));
+        let (effects, update) =
+            reduce_workspace_action(&mut state, Action::SelectTask("a".to_owned()));
+        assert_eq!(update, ComposerInputUpdate::Reset);
+        assert_eq!(state.composer, "draft A");
+        assert_eq!(state.composer_attachments.len(), 1);
+        assert_eq!(state.composer_attachments[0].path, file);
+        assert!(effects.iter().all(|effect| !matches!(
+            effect,
+            Effect::CreateTask { .. } | Effect::StartTurn { .. } | Effect::SteerTurn { .. }
+        )));
+
+        reduce_workspace_action(&mut state, Action::ComposerChanged(String::new()));
+        assert!(state.task_has_draft("a"));
+        reduce_workspace_action(&mut state, Action::RemoveComposerAttachment(0));
+        assert!(!state.task_has_draft("a"));
+        assert!(state.task_has_draft("b"));
+    }
+
+    #[test]
+    fn a_rejected_send_resyncs_the_selected_editor_after_returning_to_its_chat() {
+        use super::{ComposerInputUpdate, reduce_workspace_action};
+        use codex_core::{Action, Effect, RetryableUserMessage, TaskComposerSubmissionFailure};
+
+        let cwd = if cfg!(windows) {
+            r"C:\workspace"
+        } else {
+            "/workspace"
+        };
+        let mut state = AppState::default();
+        reduce_workspace_action(&mut state, Action::TaskCreated(task("b", cwd)));
+        reduce_workspace_action(&mut state, Action::TaskCreated(task("a", cwd)));
+        reduce_workspace_action(&mut state, Action::ComposerChanged("retry me".to_owned()));
+        let (effects, _) = reduce_workspace_action(&mut state, Action::SubmitComposer);
+        let [
+            Effect::StartTurn {
+                composer_draft_generation,
+                ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("expected a single message send");
+        };
+
+        reduce_workspace_action(&mut state, Action::SelectTask("b".to_owned()));
+        reduce_workspace_action(&mut state, Action::SelectTask("a".to_owned()));
+        let (effects, update) = reduce_workspace_action(
+            &mut state,
+            Action::TaskComposerSubmissionFinished {
+                task_id: "a".to_owned(),
+                composer_draft_generation: *composer_draft_generation,
+                failure: Some(TaskComposerSubmissionFailure {
+                    prompt: RetryableUserMessage {
+                        text: "retry me".to_owned(),
+                        attachments: Vec::new(),
+                    },
+                    message: "Server rejected message".to_owned(),
+                }),
+            },
+        );
+        assert_eq!(update, ComposerInputUpdate::Restore);
+        assert_eq!(state.composer, "retry me");
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn a_path_prompt_belongs_only_to_the_opening_chat_and_unsent_draft() {
+        use super::ComposerPromptTarget;
+        use codex_core::{Action, reduce};
+
+        let mut state = AppState::default();
+        let initial = ComposerPromptTarget::from_state(&state);
+        reduce(&mut state, Action::BeginNewChat);
+        assert_ne!(initial, ComposerPromptTarget::from_state(&state));
+
+        reduce(&mut state, Action::ComposerChanged("draft".to_owned()));
+        let unsent = ComposerPromptTarget::from_state(&state);
+        reduce(
+            &mut state,
+            Action::SetStatus("background update".to_owned()),
+        );
+        assert_eq!(unsent, ComposerPromptTarget::from_state(&state));
+        reduce(&mut state, Action::SubmitComposer);
+        assert_ne!(unsent, ComposerPromptTarget::from_state(&state));
+
+        reduce(&mut state, Action::SelectTask("a".to_owned()));
+        let original = ComposerPromptTarget::from_state(&state);
+        reduce(&mut state, Action::SelectTask("b".to_owned()));
+        reduce(&mut state, Action::SelectTask("a".to_owned()));
+        assert_ne!(original, ComposerPromptTarget::from_state(&state));
+    }
+
+    #[test]
+    fn composer_submission_rejects_an_oversized_edit_before_command_resolution() {
+        use codex_core::{Action, MAX_COMPOSER_BYTES, reduce};
+
+        let mut state = AppState::default();
+        reduce(
+            &mut state,
+            Action::ComposerChanged("previous prompt".to_owned()),
+        );
+        let mut input = "я".repeat(MAX_COMPOSER_BYTES / 2);
+        assert_eq!(
+            super::composer_submission_value(&input, &state, false, false).as_deref(),
+            Some(input.as_str())
+        );
+        input.push('!');
+        reduce(&mut state, Action::ComposerChanged(input.clone()));
+        assert!(state.composer_error.is_some());
+        assert_eq!(state.composer, "previous prompt");
+        assert_eq!(
+            super::composer_submission_value(&input, &state, false, false),
+            None
+        );
+        let oversized_command = format!("/project{}", " ".repeat(MAX_COMPOSER_BYTES));
+        assert_eq!(
+            super::composer_submission_value(&oversized_command, &state, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn only_secondary_enter_submits_before_the_multiline_input_edits_the_draft() {
+        for (binding, submit) in [
+            ("secondary-enter", true),
+            ("enter", false),
+            ("shift-enter", false),
+            ("secondary-shift-enter", false),
+        ] {
+            let Ok(key) = gpui::Keystroke::parse(binding) else {
+                panic!("invalid test binding: {binding}");
+            };
+            assert_eq!(super::is_composer_submit_key(&key), submit);
+        }
     }
 
     #[test]

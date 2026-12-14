@@ -103,6 +103,7 @@ jobs:
             mesa-vulkan-drivers \
             pkg-config \
             xauth \
+            xdotool \
             xvfb
 
       - uses: actions/download-artifact@v8

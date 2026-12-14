@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 pub const MAX_COMPOSER_BYTES: usize = 256 * 1024;
 pub const MAX_COMPOSER_ATTACHMENTS: usize = 32;
+const MAX_INACTIVE_TASK_DRAFTS: usize = 20;
+const MAX_INACTIVE_TASK_DRAFT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_ATTACHMENT_LABEL_BYTES: usize = 512;
 pub const MAX_FUZZY_FILE_QUERY_BYTES: usize = 1_024;
 pub const MAX_FUZZY_FILE_RESULTS: usize = 100;
@@ -1204,6 +1206,12 @@ impl Default for TimelineState {
 pub struct RetryableUserMessage {
     pub text: String,
     pub attachments: Vec<ComposerAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskComposerSubmissionFailure {
+    pub prompt: RetryableUserMessage,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4195,6 +4203,97 @@ impl Default for ComposerControlsState {
     }
 }
 
+#[derive(Clone)]
+struct PendingTaskDraft {
+    task_id: String,
+    workspace: PathBuf,
+    generation: u64,
+    can_restore: bool,
+}
+
+#[derive(Clone)]
+struct TaskDraft {
+    task_id: String,
+    workspace: PathBuf,
+    text: String,
+    attachments: Vec<ComposerAttachment>,
+}
+
+impl TaskDraft {
+    fn retained_bytes(&self) -> usize {
+        self.task_id
+            .capacity()
+            .saturating_add(self.workspace.capacity())
+            .saturating_add(self.text.capacity())
+            .saturating_add(
+                self.attachments
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ComposerAttachment>()),
+            )
+            .saturating_add(self.attachments.iter().fold(0usize, |total, attachment| {
+                total
+                    .saturating_add(attachment.path.capacity())
+                    .saturating_add(attachment.name.capacity())
+            }))
+    }
+}
+
+/// Session-only editor state. Only the active editor holds the selected chat's draft.
+#[derive(Clone, Default)]
+pub struct TaskDrafts {
+    active_workspace: Option<PathBuf>,
+    entries: VecDeque<TaskDraft>,
+    pending: VecDeque<PendingTaskDraft>,
+    account_observed: bool,
+}
+
+impl std::fmt::Debug for TaskDrafts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TaskDrafts")
+            .field("count", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl TaskDrafts {
+    fn take(&mut self, task_id: &str) -> Option<TaskDraft> {
+        let index = self
+            .entries
+            .iter()
+            .position(|draft| draft.task_id == task_id)?;
+        self.entries.remove(index)
+    }
+
+    fn forget_pending(&mut self, task_id: &str) {
+        self.pending.retain(|pending| pending.task_id != task_id);
+    }
+
+    fn keep(&mut self, draft: TaskDraft) -> bool {
+        let bytes = draft.retained_bytes();
+        if bytes > MAX_INACTIVE_TASK_DRAFT_BYTES {
+            return false;
+        }
+        let mut total = bytes
+            + self
+                .entries
+                .iter()
+                .map(TaskDraft::retained_bytes)
+                .sum::<usize>();
+        while self.entries.len() >= MAX_INACTIVE_TASK_DRAFTS
+            || total > MAX_INACTIVE_TASK_DRAFT_BYTES
+        {
+            if let Some(oldest) = self.entries.pop_front() {
+                total -= oldest.retained_bytes();
+            } else {
+                break;
+            }
+        }
+        self.entries.push_back(draft);
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub connection: ConnectionStatus,
@@ -4222,6 +4321,7 @@ pub struct AppState {
     pub new_chat_cwd: Option<PathBuf>,
     pub new_chat_draft_generation: u64,
     pub composer_draft_generation: u64,
+    pub task_drafts: TaskDrafts,
     pub timelines: HashMap<String, TimelineState>,
     pub goals: HashMap<String, ThreadGoalState>,
     pub composer: String,
@@ -4265,6 +4365,23 @@ pub struct AppState {
     pub status_message: Option<String>,
 }
 
+impl AppState {
+    /// Whether this existing chat has unsent text or attachment references in memory.
+    #[must_use]
+    pub fn task_has_draft(&self, task_id: &str) -> bool {
+        if self.selected_task_id.as_deref() == Some(task_id) {
+            return composer_has_draft(self);
+        }
+        self.task_drafts
+            .entries
+            .iter()
+            .find(|draft| draft.task_id == task_id)
+            .is_some_and(|draft| {
+                task_draft_workspace(self, task_id) == Some(draft.workspace.as_path())
+            })
+    }
+}
+
 impl Default for AppState {
     fn default() -> Self {
         Self {
@@ -4293,6 +4410,7 @@ impl Default for AppState {
             new_chat_cwd: None,
             new_chat_draft_generation: 0,
             composer_draft_generation: 0,
+            task_drafts: TaskDrafts::default(),
             timelines: HashMap::new(),
             goals: HashMap::new(),
             composer: String::new(),
@@ -4848,6 +4966,11 @@ pub enum Action {
     AddComposerDesktopApp(String),
     RemoveComposerAttachment(usize),
     SubmitComposer,
+    TaskComposerSubmissionFinished {
+        task_id: String,
+        composer_draft_generation: u64,
+        failure: Option<TaskComposerSubmissionFailure>,
+    },
     ComposerSubmissionFailed {
         task_id: Option<String>,
         new_chat_draft_generation: Option<u64>,
@@ -4888,6 +5011,7 @@ pub enum Action {
     },
     TurnInterruptFailed {
         task_id: String,
+        turn_id: String,
         message: String,
     },
     SafetyBufferingUpdated {
@@ -4925,6 +5049,10 @@ pub enum Action {
     TimelineItemCompleted {
         task_id: String,
         item_id: String,
+    },
+    ServerRequestResolved {
+        task_id: String,
+        request_id: String,
     },
     ApprovalRequested(ApprovalRequest),
     ResolveApproval {
@@ -7005,6 +7133,8 @@ fn clear_mcp_auth_for_context_change(state: &mut AppState, departing_task_id: Op
 
 fn prepare_new_chat(state: &mut AppState, cwd: Option<PathBuf>) -> Vec<Effect> {
     let departing_task_id = state.selected_task_id.clone();
+    stash_active_task_draft(state);
+    state.task_drafts.active_workspace = None;
     if state.selected_task_id.is_some() || state.new_chat_cwd != cwd {
         clear_git_for_context_change(state);
         clear_mcp_auth_for_context_change(state, departing_task_id.as_deref());
@@ -7027,13 +7157,10 @@ fn prepare_new_chat(state: &mut AppState, cwd: Option<PathBuf>) -> Vec<Effect> {
     state.artifacts = ArtifactState::default();
     let defaults = state.composer_controls.new_chat_defaults.clone();
     apply_composer_settings(state, defaults);
-    state.composer.clear();
-    state.composer_attachments.clear();
-    state.composer_error = None;
+    clear_active_composer_draft(state);
     state.chat_memory.new_chat_preferences = None;
     state.composer_controls.plan_mode = false;
     state.composer_controls.goal_mode = false;
-    advance_new_chat_draft_generation(state);
     state.marketplace.skills_status = Some(LoadStatus::Loading);
     effects.push(refresh_skills_effect(
         state,
@@ -7079,14 +7206,191 @@ fn advance_composer_draft_generation(state: &mut AppState) {
     }
 }
 
-fn clear_active_composer_draft(state: &mut AppState) {
-    let changed = !state.composer.is_empty() || !state.composer_attachments.is_empty();
-    state.composer.clear();
-    state.composer_attachments.clear();
-    state.composer_error = None;
-    if changed {
-        advance_composer_draft_generation(state);
+fn composer_draft_edited(state: &mut AppState) {
+    if let Some(task_id) = &state.selected_task_id
+        && let Some(pending) = state
+            .task_drafts
+            .pending
+            .iter_mut()
+            .find(|pending| &pending.task_id == task_id)
+    {
+        pending.can_restore = false;
     }
+    advance_composer_draft_generation(state);
+}
+
+const STOP_PENDING_NOTICE: &str = "Message not sent. Send again after the turn stops.";
+
+fn clear_active_composer_draft(state: &mut AppState) {
+    if state.status_message.as_deref() == Some(STOP_PENDING_NOTICE) {
+        state.status_message = None;
+    }
+    state.composer = String::new();
+    state.composer_attachments = Vec::new();
+    state.composer_error = None;
+    advance_composer_draft_generation(state);
+}
+
+fn composer_has_draft(state: &AppState) -> bool {
+    !state.composer.trim().is_empty() || !state.composer_attachments.is_empty()
+}
+
+fn task_draft_workspace<'a>(state: &'a AppState, task_id: &str) -> Option<&'a Path> {
+    state
+        .tasks
+        .iter()
+        .find(|task| task.id == task_id)
+        .map(|task| task.cwd.as_path())
+}
+
+fn bounded_draft_workspace(workspace: &Path) -> Option<PathBuf> {
+    (workspace.as_os_str().len() <= MAX_WORKTREE_ROOT_BYTES).then(|| workspace.to_path_buf())
+}
+
+fn stash_active_task_draft(state: &mut AppState) {
+    let Some(task_id) = state.selected_task_id.as_deref() else {
+        return;
+    };
+    state.task_drafts.take(task_id);
+    if !composer_has_draft(state) || task_id.is_empty() || task_id.len() > MAX_PINNED_TASK_ID_BYTES
+    {
+        return;
+    }
+    let Some(workspace) = state.task_drafts.active_workspace.as_ref() else {
+        return;
+    };
+    if task_draft_workspace(state, task_id).is_some_and(|current| current != workspace) {
+        return;
+    }
+    let draft = TaskDraft {
+        task_id: task_id.to_owned(),
+        workspace: workspace.clone(),
+        text: std::mem::take(&mut state.composer),
+        attachments: std::mem::take(&mut state.composer_attachments),
+    };
+    if !state.task_drafts.keep(draft) {
+        state.status_message =
+            Some("This draft was too large to keep when switching chats.".to_owned());
+    }
+}
+
+fn reconcile_task_draft_workspaces(state: &mut AppState) {
+    let tasks = &state.tasks;
+    let workspace_matches = |task_id: &str, workspace: &Path| {
+        tasks
+            .iter()
+            .find(|task| task.id == task_id)
+            .is_none_or(|task| task.cwd == workspace)
+    };
+    state
+        .task_drafts
+        .entries
+        .retain(|draft| workspace_matches(&draft.task_id, &draft.workspace));
+    state
+        .task_drafts
+        .pending
+        .retain(|pending| workspace_matches(&pending.task_id, &pending.workspace));
+    let workspace = state
+        .selected_task_id
+        .as_deref()
+        .and_then(|task_id| task_draft_workspace(state, task_id));
+    let Some(workspace) = workspace else {
+        return;
+    };
+    if state.task_drafts.active_workspace.as_deref() != Some(workspace) {
+        let workspace = bounded_draft_workspace(workspace);
+        if state.task_drafts.active_workspace != workspace {
+            state.task_drafts.active_workspace = workspace;
+            advance_task_selection_generation(state);
+            clear_active_composer_draft(state);
+        }
+    }
+}
+
+fn record_task_composer_submission(state: &mut AppState, task_id: &str) {
+    // The global editor generation also changes on navigation. A submitted message
+    // needs its own owner token until the matching RPC result arrives.
+    advance_composer_draft_generation(state);
+    state.task_drafts.forget_pending(task_id);
+    let Some(workspace) = state.task_drafts.active_workspace.clone() else {
+        return;
+    };
+    if task_id.is_empty() || task_id.len() > MAX_PINNED_TASK_ID_BYTES {
+        return;
+    }
+    if state.task_drafts.pending.len() >= MAX_INACTIVE_TASK_DRAFTS {
+        state.task_drafts.pending.pop_front();
+    }
+    state.task_drafts.pending.push_back(PendingTaskDraft {
+        task_id: task_id.to_owned(),
+        workspace,
+        generation: state.composer_draft_generation,
+        can_restore: true,
+    });
+}
+
+fn finish_task_composer_submission(
+    state: &mut AppState,
+    task_id: String,
+    generation: u64,
+    failure: Option<TaskComposerSubmissionFailure>,
+) {
+    let Some(index) = state
+        .task_drafts
+        .pending
+        .iter()
+        .position(|pending| pending.task_id == task_id && pending.generation == generation)
+    else {
+        return;
+    };
+    let Some(pending) = state.task_drafts.pending.remove(index) else {
+        return;
+    };
+    let Some(TaskComposerSubmissionFailure {
+        mut prompt,
+        message,
+    }) = failure
+    else {
+        return;
+    };
+    if task_draft_workspace(state, &task_id).is_some_and(|cwd| cwd != pending.workspace) {
+        return;
+    }
+    state.status_message = Some(bounded_string(message, 16 * 1024));
+    if !pending.can_restore {
+        return;
+    }
+    normalize_retryable_user_message(&mut prompt);
+    if state.selected_task_id.as_deref() == Some(task_id.as_str()) {
+        if state.task_drafts.active_workspace.as_ref() == Some(&pending.workspace)
+            && !composer_has_draft(state)
+        {
+            restore_retry_prompt(state, &prompt);
+        }
+    } else if !state
+        .task_drafts
+        .entries
+        .iter()
+        .any(|draft| draft.task_id == task_id)
+        && (!prompt.text.trim().is_empty() || !prompt.attachments.is_empty())
+    {
+        state.task_drafts.keep(TaskDraft {
+            task_id,
+            workspace: pending.workspace,
+            text: prompt.text,
+            attachments: prompt.attachments,
+        });
+    }
+}
+
+fn clear_session_drafts(state: &mut AppState) {
+    state.task_drafts.entries.clear();
+    state.task_drafts.pending.clear();
+    clear_active_composer_draft(state);
+}
+
+fn draft_account_identity(profile: Option<&AccountProfile>) -> Option<(AccountKind, Option<&str>)> {
+    profile.map(|profile| (profile.kind, profile.email.as_deref()))
 }
 
 fn fork_task(state: &mut AppState, task_id: &str, new_worktree: bool) -> Vec<Effect> {
@@ -7949,6 +8253,37 @@ fn installed_apps_current_for_selected_task(state: &AppState) -> bool {
         && state.marketplace.installed_apps_thread_id == state.selected_task_id
 }
 
+fn reset_chat_session(state: &mut AppState) {
+    state.approvals.clear();
+    state.user_input_requests.clear();
+    state.mcp_elicitations.clear();
+    // Only the selected chat is reloaded automatically on reconnect.
+    for goal in state.goals.values_mut() {
+        if goal.status == LoadStatus::Loading {
+            goal.status = LoadStatus::Idle;
+        }
+    }
+    for timeline in state.timelines.values_mut() {
+        if timeline.status == LoadStatus::Loading {
+            timeline.generation = timeline.generation.saturating_add(1);
+            timeline.status = LoadStatus::Idle;
+            timeline.next_cursor = None;
+        }
+        timeline.compaction_in_flight = false;
+        timeline.runtime_status_loaded = false;
+        timeline.interrupt_pending = false;
+        timeline.goal_continuation_pending = false;
+        if let Some(buffering) = timeline
+            .safety_buffering
+            .as_mut()
+            .filter(|buffering| buffering.retry_pending)
+        {
+            buffering.retry_pending = false;
+            buffering.dismissed = false;
+        }
+    }
+}
+
 pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
     match action {
         Action::Connect | Action::RetryConnection => {
@@ -8041,6 +8376,20 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
             effects
         }
+        // The out-of-band disconnect signal may overtake queued server events.
+        Action::ApprovalRequested(_)
+        | Action::UserInputRequested(_)
+        | Action::McpElicitationRequested(_)
+        | Action::GoalLoaded { .. }
+        | Action::GoalLoadFailed { .. }
+        | Action::TaskRuntimeLoaded { .. }
+            if matches!(
+                state.connection,
+                ConnectionStatus::Connecting | ConnectionStatus::Recovering { .. }
+            ) =>
+        {
+            Vec::new()
+        }
         Action::ConnectionLost => {
             state.review_start.pending = None;
             state.review_start.terminal_events.clear();
@@ -8066,6 +8415,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             if !reconnect {
                 return Vec::new();
             }
+            reset_chat_session(state);
             state.connection = ConnectionStatus::Recovering {
                 attempt: 0,
                 retry_in_ms: None,
@@ -8085,7 +8435,6 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.imports.history_status = LoadStatus::Failed;
             }
             state.imports.active_import_ids.clear();
-            state.mcp_elicitations.clear();
             state.marketplace.pending_plugin_id = None;
             state.marketplace.pending_app_id = None;
             state.marketplace.pending_mcp_key = None;
@@ -8102,19 +8451,6 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 generation,
                 ..FuzzyFileSearchState::default()
             };
-            for timeline in state.timelines.values_mut() {
-                timeline.runtime_status_loaded = false;
-                timeline.interrupt_pending = false;
-                timeline.goal_continuation_pending = false;
-                if let Some(buffering) = timeline
-                    .safety_buffering
-                    .as_mut()
-                    .filter(|buffering| buffering.retry_pending)
-                {
-                    buffering.retry_pending = false;
-                    buffering.dismissed = false;
-                }
-            }
             vec![Effect::ScheduleAppServerReconnect]
         }
         Action::ConnectionRetryScheduled {
@@ -8233,6 +8569,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             codex_home,
             codex_home_default,
         } => {
+            if state
+                .runtime
+                .codex_home
+                .as_ref()
+                .is_some_and(|home| home != &codex_home)
+            {
+                clear_session_drafts(state);
+            }
             state.runtime.codex_binary = Some(codex_binary);
             state.runtime.codex_home = Some(codex_home);
             state.runtime.codex_home_default = codex_home_default;
@@ -9303,6 +9647,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
         }
         Action::TaskArchived(task_id) => {
+            state.task_drafts.take(&task_id);
+            state.task_drafts.forget_pending(&task_id);
             state
                 .background_completion_task_ids
                 .retain(|completed_task_id| completed_task_id != &task_id);
@@ -9339,11 +9685,18 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state
                 .approvals
                 .retain(|approval| approval.task_id != task_id);
+            state
+                .user_input_requests
+                .retain(|request| request.task_id != task_id);
+            state
+                .mcp_elicitations
+                .retain(|request| request.task_id() != task_id);
             if state.selected_task_id.as_deref() == Some(task_id.as_str()) {
                 clear_mcp_auth_for_context_change(state, Some(task_id.as_str()));
                 advance_task_selection_generation(state);
                 clear_pending_task_fork_status(state);
                 state.selected_task_id = None;
+                state.task_drafts.active_workspace = None;
                 state.artifacts = ArtifactState::default();
                 clear_active_composer_draft(state);
             }
@@ -9534,6 +9887,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
         }
         Action::TaskUnarchived(task) => {
+            state.task_drafts.take(&task.id);
+            state.task_drafts.forget_pending(&task.id);
             state
                 .archived_tasks
                 .tasks
@@ -9565,6 +9920,21 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
         Action::ArchivedTasksDeleted { task_ids, kind } => {
             let deleted_count = task_ids.len();
             let deleted_ids: HashSet<_> = task_ids.into_iter().collect();
+            state
+                .task_drafts
+                .entries
+                .retain(|draft| !deleted_ids.contains(&draft.task_id));
+            state
+                .task_drafts
+                .pending
+                .retain(|pending| !deleted_ids.contains(&pending.task_id));
+            if state
+                .selected_task_id
+                .as_ref()
+                .is_some_and(|task_id| deleted_ids.contains(task_id))
+            {
+                clear_active_composer_draft(state);
+            }
             state
                 .archived_tasks
                 .tasks
@@ -9658,11 +10028,17 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             let git_context_changed = previous_task_id.as_deref() != Some(task_id.as_str())
                 || previous_cwd.as_ref() != Some(&cwd);
             if previous_task_id.as_deref() != Some(task_id.as_str()) {
+                stash_active_task_draft(state);
+                clear_mcp_auth_for_context_change(state, previous_task_id.as_deref());
+            }
+            if git_context_changed {
                 advance_task_selection_generation(state);
                 clear_pending_task_fork_status(state);
                 clear_active_composer_draft(state);
-                clear_mcp_auth_for_context_change(state, previous_task_id.as_deref());
             }
+            state.task_drafts.take(&task_id);
+            state.task_drafts.forget_pending(&task_id);
+            state.task_drafts.active_workspace = bounded_draft_workspace(&cwd);
             remember_local_project(state, &cwd);
             state.new_chat_cwd = None;
             state.chat_memory.new_chat_preferences = None;
@@ -9732,6 +10108,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.tasks = tasks;
             }
             state.tasks.truncate(MAX_VISIBLE_THREADS);
+            reconcile_task_draft_workspaces(state);
             let tasks = &state.tasks;
             state
                 .background_completion_task_ids
@@ -9783,6 +10160,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.tasks.insert(0, task);
             }
             state.tasks.truncate(MAX_VISIBLE_THREADS);
+            reconcile_task_draft_workspaces(state);
             if truncated {
                 state.status_message = Some(format!(
                     "Restored the first {MAX_LOADED_THREADS} loaded chats."
@@ -9826,7 +10204,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.tasks.insert(0, task);
                 state.tasks.truncate(MAX_VISIBLE_THREADS);
             }
+            let selected_cwd = task_draft_workspace(state, &task_id).map(Path::to_path_buf);
             if task_changed {
+                // Remove the destination first; saving the departure cannot evict it.
+                let restored = state
+                    .task_drafts
+                    .take(&task_id)
+                    .filter(|draft| selected_cwd.as_ref() == Some(&draft.workspace));
+                stash_active_task_draft(state);
                 advance_task_selection_generation(state);
                 clear_pending_task_fork_status(state);
                 state.artifacts = ArtifactState::default();
@@ -9837,6 +10222,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.marketplace.app_detail = None;
                 state.marketplace.app_detail_error = None;
                 clear_active_composer_draft(state);
+                state.task_drafts.active_workspace =
+                    selected_cwd.as_deref().and_then(bounded_draft_workspace);
+                if let Some(draft) = restored {
+                    state.composer = draft.text;
+                    state.composer_attachments = draft.attachments;
+                }
+            } else {
+                reconcile_task_draft_workspaces(state);
             }
             state.selected_task_id = Some(task_id.clone());
             if state.process_manager.task_id.as_deref() != Some(task_id.as_str()) {
@@ -9845,11 +10238,6 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     ..ProcessManagerState::default()
                 };
             }
-            let selected_cwd = state
-                .tasks
-                .iter()
-                .find(|task| task.id == task_id)
-                .map(|task| task.cwd.clone());
             if let Some(cwd) = selected_cwd.as_ref() {
                 remember_local_project(state, cwd);
             }
@@ -11715,7 +12103,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.composer = text;
                 state.composer_error = None;
                 if changed {
-                    advance_composer_draft_generation(state);
+                    composer_draft_edited(state);
                 }
             } else {
                 state.composer_error = Some("Message exceeds the 256 KiB limit.".to_owned());
@@ -11780,7 +12168,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 }
             }
             if state.composer_attachments.len() != attachment_count {
-                advance_composer_draft_generation(state);
+                composer_draft_edited(state);
             }
             Vec::new()
         }
@@ -11808,7 +12196,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     kind: ComposerAttachmentKind::Skill,
                 });
                 state.composer_error = None;
-                advance_composer_draft_generation(state);
+                composer_draft_edited(state);
             }
             Vec::new()
         }
@@ -11849,7 +12237,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     kind: ComposerAttachmentKind::App,
                 });
                 state.composer_error = None;
-                advance_composer_draft_generation(state);
+                composer_draft_edited(state);
             }
             Vec::new()
         }
@@ -11887,7 +12275,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     kind: ComposerAttachmentKind::Plugin,
                 });
                 state.composer_error = None;
-                advance_composer_draft_generation(state);
+                composer_draft_edited(state);
             }
             if plugin.installed {
                 Vec::new()
@@ -11948,7 +12336,7 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     kind: ComposerAttachmentKind::Plugin,
                 });
                 state.composer_error = None;
-                advance_composer_draft_generation(state);
+                composer_draft_edited(state);
             }
             if plugin.installed {
                 Vec::new()
@@ -11967,11 +12355,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             if index < state.composer_attachments.len() {
                 state.composer_attachments.remove(index);
                 state.composer_error = None;
-                advance_composer_draft_generation(state);
+                composer_draft_edited(state);
             }
             Vec::new()
         }
         Action::SubmitComposer => {
+            if state.status_message.as_deref() == Some(STOP_PENDING_NOTICE) {
+                state.status_message = None;
+            }
             let text = state.composer.trim().to_owned();
             if text == "/new" {
                 if !state.composer_attachments.is_empty() {
@@ -12204,19 +12595,24 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 return Vec::new();
             }
             if let Some(task_id) = state.selected_task_id.as_deref()
-                && state.timelines.get(task_id).is_some_and(|timeline| {
-                    timeline.active_turn_id == timeline.active_review_turn_id
-                        && timeline.active_turn_id.is_some()
-                })
+                && let Some(timeline) = state.timelines.get(task_id)
+                && timeline.active_turn_id.is_some()
             {
-                state.composer_error = Some("A review is in progress.".to_owned());
-                return Vec::new();
+                if timeline.active_turn_id == timeline.active_review_turn_id {
+                    state.composer_error = Some("A review is in progress.".to_owned());
+                    return Vec::new();
+                }
+                if timeline.interrupt_pending {
+                    state.status_message = Some(STOP_PENDING_NOTICE.to_owned());
+                    return Vec::new();
+                }
             }
             let attachments = std::mem::take(&mut state.composer_attachments);
             let plan_mode = state.composer_controls.plan_mode;
             state.composer.clear();
             state.composer_error = None;
             if let Some(task_id) = state.selected_task_id.clone() {
+                record_task_composer_submission(state, &task_id);
                 if let Some(expected_turn_id) = state
                     .timelines
                     .get(&task_id)
@@ -12276,6 +12672,14 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 }]
             }
         }
+        Action::TaskComposerSubmissionFinished {
+            task_id,
+            composer_draft_generation,
+            failure,
+        } => {
+            finish_task_composer_submission(state, task_id, composer_draft_generation, failure);
+            Vec::new()
+        }
         Action::ComposerSubmissionFailed {
             task_id,
             new_chat_draft_generation,
@@ -12334,10 +12738,12 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 .background_completion_task_ids
                 .retain(|completed_task_id| completed_task_id != &task_id);
             let timeline = state.timelines.entry(task_id.clone()).or_default();
-            if timeline.active_turn_id.as_deref() != Some(turn_id.as_str()) {
-                timeline.retryable_turn = None;
-                timeline.safety_buffering = None;
+            // The turn/start response and turn/started notification can both arrive.
+            if timeline.active_turn_id.as_deref() == Some(turn_id.as_str()) {
+                return Vec::new();
             }
+            timeline.retryable_turn = None;
+            timeline.safety_buffering = None;
             if timeline.active_review_turn_id.as_deref() != Some(turn_id.as_str()) {
                 timeline.active_review_turn_id = None;
             }
@@ -12538,13 +12944,17 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             });
             Vec::new()
         }
-        Action::TurnInterruptFailed { task_id, message } => {
-            state
-                .timelines
-                .entry(task_id)
-                .or_default()
-                .interrupt_pending = false;
-            state.status_message = Some(message);
+        Action::TurnInterruptFailed {
+            task_id,
+            turn_id,
+            message,
+        } => {
+            if let Some(timeline) = state.timelines.get_mut(&task_id)
+                && timeline.active_turn_id.as_deref() == Some(turn_id.as_str())
+            {
+                timeline.interrupt_pending = false;
+                state.status_message = Some(message);
+            }
             Vec::new()
         }
         Action::SafetyBufferingUpdated {
@@ -12758,6 +13168,45 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 if item.kind == TimelineKind::ContextCompaction {
                     timeline.compaction_in_flight = false;
                 }
+            }
+            Vec::new()
+        }
+        Action::ServerRequestResolved {
+            task_id,
+            request_id,
+        } => {
+            // The server can close a request on interruption or after another client
+            // answers it. Dismissing its card must never send a second response.
+            let mut dismissed = false;
+            let mut has_other_request = false;
+            let mut keep = |thread: &str, id: &str| {
+                if thread != task_id {
+                    return true;
+                }
+                if id == request_id {
+                    dismissed = true;
+                    return false;
+                }
+                has_other_request = true;
+                true
+            };
+            state
+                .approvals
+                .retain(|request| keep(&request.task_id, &request.request_id));
+            state
+                .user_input_requests
+                .retain(|request| keep(&request.task_id, &request.request_id));
+            state
+                .mcp_elicitations
+                .retain(|request| keep(request.task_id(), request.request_id()));
+            if dismissed
+                && !has_other_request
+                && state.connection == ConnectionStatus::Online
+                && state.tasks.iter().any(|task| {
+                    task.id == task_id && task.status == TaskRunStatus::WaitingForApproval
+                })
+            {
+                return reduce(state, Action::RefreshTasks);
             }
             Vec::new()
         }
@@ -14493,6 +14942,13 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                     bucket.tokens >= 0 && is_valid_account_daily_usage_date(&bucket.start_date)
                 });
             }
+            let previous_identity = draft_account_identity(state.account.profile.as_ref());
+            if (state.task_drafts.account_observed || previous_identity.is_some())
+                && previous_identity != draft_account_identity(profile.as_ref())
+            {
+                clear_session_drafts(state);
+            }
+            state.task_drafts.account_observed = true;
             let connected = profile.is_some();
             state.account.status = LoadStatus::Ready;
             state.account.profile = profile;
@@ -14662,6 +15118,9 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             if state.account.auth_operation != AccountAuthOperation::SubmittingBedrock {
                 return Vec::new();
             }
+            reset_chat_session(state);
+            clear_session_drafts(state);
+            state.task_drafts.account_observed = false;
             state.account.auth_operation = AccountAuthOperation::RestartingBedrock;
             state.account.login_id = None;
             state.account.login_verification_url = None;
@@ -14749,6 +15208,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.account.login_verification_url = None;
                 state.account.login_user_code = None;
                 if success {
+                    clear_session_drafts(state);
+                    state.task_drafts.account_observed = false;
                     state.account.auth_error = None;
                     state.account.status = LoadStatus::Loading;
                     return vec![Effect::LoadAccount];
@@ -14765,6 +15226,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
             if state.account.auth_operation == AccountAuthOperation::CancelingLogin {
                 if success {
+                    clear_session_drafts(state);
+                    state.task_drafts.account_observed = false;
                     state.account.auth_operation = AccountAuthOperation::LoggingOut;
                     state.account.login_id = None;
                     state.account.login_verification_url = None;
@@ -14779,6 +15242,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.account.login_verification_url = None;
             state.account.login_user_code = None;
             if success {
+                clear_session_drafts(state);
+                state.task_drafts.account_observed = false;
                 state.account.auth_error = None;
                 state.account.status = LoadStatus::Loading;
                 vec![Effect::LoadAccount]
@@ -14799,6 +15264,8 @@ pub fn reduce(state: &mut AppState, action: Action) -> Vec<Effect> {
             vec![Effect::LogoutAccount]
         }
         Action::AccountLoggedOut => {
+            clear_session_drafts(state);
+            state.task_drafts.account_observed = false;
             if state.status_message.as_deref()
                 == Some("Amazon Bedrock credentials saved. Restarting Codex runtime…")
             {
@@ -19304,6 +19771,74 @@ mod tests {
     }
 
     #[test]
+    fn server_resolutions_dismiss_only_the_matching_card_without_sending_a_response() {
+        let mut state = AppState {
+            tasks: vec![task("t1"), task("t2")],
+            connection: ConnectionStatus::Online,
+            ..AppState::default()
+        };
+        let request = ApprovalRequest {
+            task_id: "t1".to_owned(),
+            request_id: "1".to_owned(),
+            turn_id: None,
+            kind: ApprovalKind::DynamicTool,
+            title: "Test".to_owned(),
+            detail: String::new(),
+            context: ApprovalContext::DynamicTool,
+        };
+        reduce(&mut state, Action::ApprovalRequested(request.clone()));
+        state.user_input_requests.push_back(UserInputRequest {
+            task_id: "t1".to_owned(),
+            request_id: "2".to_owned(),
+            turn_id: "turn".to_owned(),
+            item_id: "item".to_owned(),
+            auto_resolution_ms: None,
+            questions: Vec::new(),
+        });
+        state
+            .mcp_elicitations
+            .push_back(McpElicitation::Url(McpUrlElicitation {
+                task_id: "t2".to_owned(),
+                request_id: "3".to_owned(),
+                turn_id: None,
+                server_name: "calendar".to_owned(),
+                elicitation_id: "e".to_owned(),
+                message: String::new(),
+                url: "https://example.com/connect".to_owned(),
+                link_opened: false,
+            }));
+
+        let resolved = |task: &str, id: &str| Action::ServerRequestResolved {
+            task_id: task.to_owned(),
+            request_id: id.to_owned(),
+        };
+        assert!(reduce(&mut state, resolved("t2", "1")).is_empty());
+        assert_eq!(state.approvals.front(), Some(&request));
+        assert!(reduce(&mut state, resolved("t1", "1")).is_empty());
+        assert!(state.approvals.is_empty());
+        assert_eq!(state.user_input_requests.len(), 1);
+        assert_eq!(state.mcp_elicitations.len(), 1);
+        assert!(reduce(&mut state, resolved("t1", "1")).is_empty());
+        assert!(
+            reduce(
+                &mut state,
+                Action::ResolveApproval {
+                    request_id: "1".to_owned(),
+                    decision: ApprovalDecision::Accept
+                }
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            reduce(&mut state, resolved("t1", "2")).as_slice(),
+            [Effect::LoadTasks { .. }]
+        ));
+        assert!(state.user_input_requests.is_empty());
+        assert!(reduce(&mut state, resolved("t2", "3")).is_empty());
+        assert!(state.mcp_elicitations.is_empty());
+    }
+
+    #[test]
     fn approval_reducer_preserves_the_typed_stable_decision() {
         let mut state = AppState {
             tasks: vec![task("thread-1")],
@@ -21189,6 +21724,7 @@ mod tests {
             &mut state,
             Action::TurnInterruptFailed {
                 task_id: "t1".to_owned(),
+                turn_id: "turn-1".to_owned(),
                 message: "failed to stop turn".to_owned(),
             },
         );
@@ -21198,6 +21734,122 @@ mod tests {
                 .get("t1")
                 .is_some_and(|timeline| !timeline.interrupt_pending)
         );
+    }
+
+    #[test]
+    fn submitting_during_stop_keeps_the_draft_until_an_explicit_resend() {
+        let mut state = AppState::default();
+        reduce(&mut state, Action::TaskCreated(task("chat")));
+        reduce(
+            &mut state,
+            Action::TurnStarted {
+                task_id: "chat".to_owned(),
+                turn_id: "old".to_owned(),
+            },
+        );
+        reduce(&mut state, Action::InterruptActiveTurn);
+        reduce(&mut state, Action::ComposerChanged("new work".to_owned()));
+        reduce(
+            &mut state,
+            Action::AddComposerAttachments(vec![repository_path().join("notes.md")]),
+        );
+        let draft_attachments = state.composer_attachments.clone();
+
+        assert!(reduce(&mut state, Action::SubmitComposer).is_empty());
+        assert_eq!(state.composer, "new work");
+        assert_eq!(state.composer_attachments, draft_attachments);
+        assert!(state.composer_error.is_none());
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("Message not sent. Send again after the turn stops.")
+        );
+        assert!(
+            reduce(
+                &mut state,
+                Action::TurnInterrupted {
+                    task_id: "chat".to_owned(),
+                    turn_id: "old".to_owned(),
+                }
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            reduce(&mut state, Action::SubmitComposer).as_slice(),
+            [Effect::StartTurn { task_id, text, attachments, .. }]
+                if task_id == "chat" && text == "new work"
+                    && attachments.len() == 1 && attachments == &draft_attachments
+        ));
+        assert!(state.status_message.is_none());
+    }
+
+    #[test]
+    fn duplicate_turn_start_preserves_diff_and_pending_stop() {
+        let mut state = AppState::default();
+        reduce(&mut state, Action::TaskCreated(task("t1")));
+        let started = Action::TurnStarted {
+            task_id: "t1".to_owned(),
+            turn_id: "turn-1".to_owned(),
+        };
+        reduce(&mut state, started.clone());
+        reduce(
+            &mut state,
+            Action::TurnDiffUpdated {
+                task_id: "t1".to_owned(),
+                turn_id: "turn-1".to_owned(),
+                diff: "+first".to_owned(),
+                truncated: false,
+            },
+        );
+        reduce(&mut state, Action::InterruptActiveTurn);
+
+        reduce(&mut state, started);
+
+        assert!(reduce(&mut state, Action::InterruptActiveTurn).is_empty());
+        assert_eq!(
+            state.timelines["t1"]
+                .last_turn_diff
+                .as_ref()
+                .map(|diff| diff.unified_diff.as_str()),
+            Some("+first")
+        );
+    }
+
+    #[test]
+    fn late_stop_failure_cannot_release_another_turn_or_recreate_an_archived_chat() {
+        let mut state = AppState::default();
+        reduce(&mut state, Action::TaskCreated(task("t1")));
+        for turn_id in ["old", "current"] {
+            reduce(
+                &mut state,
+                Action::TurnStarted {
+                    task_id: "t1".to_owned(),
+                    turn_id: turn_id.to_owned(),
+                },
+            );
+            reduce(&mut state, Action::InterruptActiveTurn);
+            if turn_id == "old" {
+                reduce(
+                    &mut state,
+                    Action::TurnInterrupted {
+                        task_id: "t1".to_owned(),
+                        turn_id: turn_id.to_owned(),
+                    },
+                );
+            }
+        }
+        let failure = Action::TurnInterruptFailed {
+            task_id: "t1".to_owned(),
+            turn_id: "old".to_owned(),
+            message: "old failure".to_owned(),
+        };
+
+        reduce(&mut state, failure.clone());
+        assert!(state.timelines["t1"].interrupt_pending);
+        assert!(state.status_message.is_none());
+
+        reduce(&mut state, Action::TaskArchived("t1".to_owned()));
+        reduce(&mut state, failure);
+        assert!(!state.timelines.contains_key("t1"));
     }
 
     #[test]
@@ -23537,7 +24189,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_draft_is_cleared_only_when_selected_task_changes() {
+    fn composer_draft_is_restored_only_to_its_selected_chat() {
         let mut state = AppState::default();
         reduce(&mut state, Action::TaskCreated(task("t1")));
         reduce(&mut state, Action::TaskCreated(task("t2")));
@@ -23554,14 +24206,297 @@ mod tests {
 
         reduce(&mut state, Action::SelectTask("t1".to_owned()));
         assert_eq!(state.composer, "/shell git status --short");
-        assert_eq!(state.composer_attachments, [attachment]);
+        assert_eq!(
+            state.composer_attachments.as_slice(),
+            std::slice::from_ref(&attachment)
+        );
         assert_eq!(state.composer_error.as_deref(), Some("keep this error"));
 
         reduce(&mut state, Action::SelectTask("t2".to_owned()));
         assert!(state.composer.is_empty());
         assert!(state.composer_attachments.is_empty());
         assert_eq!(state.composer_error, None);
+        assert!(state.task_has_draft("t1"));
+        assert!(!state.task_has_draft("t2"));
         assert!(reduce(&mut state, Action::SubmitComposer).is_empty());
+        reduce(&mut state, Action::ComposerChanged("task two".to_owned()));
+
+        let effects = reduce(&mut state, Action::SelectTask("t1".to_owned()));
+        assert!(!effects.iter().any(|effect| matches!(
+            effect,
+            Effect::StartTurn { .. }
+                | Effect::SteerTurn { .. }
+                | Effect::RunThreadShellCommand { .. }
+        )));
+        assert_eq!(state.composer, "/shell git status --short");
+        assert_eq!(state.composer_attachments, [attachment]);
+        assert!(state.composer_error.is_none());
+
+        // Clearing the text and removing the chip must not leave a cached copy.
+        reduce(&mut state, Action::ComposerChanged(String::new()));
+        reduce(&mut state, Action::RemoveComposerAttachment(0));
+        reduce(&mut state, Action::SelectTask("t2".to_owned()));
+        assert_eq!(state.composer, "task two");
+        reduce(&mut state, Action::SelectTask("t1".to_owned()));
+        assert!(state.composer.is_empty());
+        assert!(state.composer_attachments.is_empty());
+    }
+
+    #[test]
+    fn task_submission_results_respect_chat_switches_and_replacements() {
+        use super::TaskComposerSubmissionFailure;
+
+        for (steer, failure_in_background, replacement, accepted) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, false, false),
+            (true, false, true, false),
+            (false, false, false, true),
+        ] {
+            let mut state = AppState::default();
+            reduce(&mut state, Action::TaskCreated(task("B")));
+            reduce(&mut state, Action::TaskCreated(task("A")));
+            if steer {
+                reduce(
+                    &mut state,
+                    Action::TurnStarted {
+                        task_id: "A".to_owned(),
+                        turn_id: "turn".to_owned(),
+                    },
+                );
+            }
+            reduce(&mut state, Action::ComposerChanged("send once".to_owned()));
+            reduce(
+                &mut state,
+                Action::AddComposerAttachments(vec![repository_path().join("draft.md")]),
+            );
+            let attachments = state.composer_attachments.clone();
+            let effects = reduce(&mut state, Action::SubmitComposer);
+            let generation = match effects.as_slice() {
+                [
+                    Effect::StartTurn {
+                        composer_draft_generation,
+                        ..
+                    },
+                ] if !steer => *composer_draft_generation,
+                [
+                    Effect::SteerTurn {
+                        composer_draft_generation,
+                        ..
+                    },
+                ] if steer => *composer_draft_generation,
+                _ => panic!("expected exactly one composer submission"),
+            };
+
+            let submission_result = |failure| Action::TaskComposerSubmissionFinished {
+                task_id: "A".to_owned(),
+                composer_draft_generation: generation,
+                failure,
+            };
+            let rejection = submission_result(Some(TaskComposerSubmissionFailure {
+                prompt: RetryableUserMessage {
+                    text: "send once".to_owned(),
+                    attachments: attachments.clone(),
+                },
+                message: "RPC rejected message".to_owned(),
+            }));
+
+            assert!(!state.task_has_draft("A"));
+            reduce(&mut state, Action::SelectTask("B".to_owned()));
+            reduce(
+                &mut state,
+                Action::ComposerChanged("B's own draft".to_owned()),
+            );
+            if failure_in_background {
+                reduce(&mut state, rejection.clone());
+                assert_eq!(state.composer, "B's own draft");
+                assert!(state.composer_attachments.is_empty());
+                assert!(state.task_has_draft("A"));
+            }
+            reduce(&mut state, Action::SelectTask("A".to_owned()));
+            if replacement {
+                reduce(
+                    &mut state,
+                    Action::ComposerChanged("newer draft".to_owned()),
+                );
+            }
+            if accepted {
+                reduce(&mut state, submission_result(None));
+            }
+            // A second copy after the result was consumed must be ignored.
+            assert!(reduce(&mut state, rejection).is_empty());
+            if accepted {
+                assert!(!state.task_has_draft("A"));
+            } else if replacement {
+                assert_eq!(state.composer, "newer draft");
+            } else {
+                assert_eq!(state.composer, "send once");
+                assert_eq!(state.composer_attachments, attachments);
+            }
+            assert!(state.task_has_draft("B"));
+        }
+    }
+
+    #[test]
+    fn changing_workspaces_never_restores_a_draft_from_the_old_workspace() {
+        let mut state = AppState::default();
+        let original = task("A");
+        reduce(&mut state, Action::TaskCreated(original.clone()));
+        reduce(
+            &mut state,
+            Action::ComposerChanged("old workspace".to_owned()),
+        );
+        let mut moved = original;
+        moved.cwd = repository_path().join("new-workspace");
+        reduce(&mut state, Action::TaskCreated(task("B")));
+        assert!(state.task_has_draft("A"));
+        let refresh_generation = state.task_generation;
+        reduce(
+            &mut state,
+            Action::TasksLoaded {
+                generation: refresh_generation,
+                tasks: vec![moved.clone(), task("B")],
+                next_cursor: None,
+                append: false,
+            },
+        );
+        reduce(&mut state, Action::SelectTask("A".to_owned()));
+        assert!(state.composer.is_empty());
+
+        // The currently open editor is also invalid if the TaskSummary moves.
+        reduce(
+            &mut state,
+            Action::ComposerChanged("new workspace".to_owned()),
+        );
+        moved.cwd = repository_path().join("another-workspace");
+        let selection_generation = state.task_selection_generation;
+        reduce(
+            &mut state,
+            Action::LoadedTasksRestored {
+                tasks: vec![moved],
+                truncated: false,
+            },
+        );
+        assert_eq!(state.selected_task_id.as_deref(), Some("A"));
+        assert_ne!(state.task_selection_generation, selection_generation);
+        assert!(state.composer.is_empty());
+    }
+
+    #[test]
+    fn archive_evicts_only_the_archived_draft() {
+        let mut state = AppState::default();
+        reduce(&mut state, Action::TaskCreated(task("A")));
+        reduce(&mut state, Action::ComposerChanged("A's draft".to_owned()));
+        reduce(&mut state, Action::TaskCreated(task("B")));
+        reduce(&mut state, Action::ComposerChanged("B's draft".to_owned()));
+        reduce(&mut state, Action::BeginNewChat);
+        assert!(state.task_has_draft("A"));
+        assert!(state.task_has_draft("B"));
+
+        reduce(&mut state, Action::TaskArchived("A".to_owned()));
+        reduce(&mut state, Action::TaskUnarchived(task("A")));
+        assert!(!state.task_has_draft("A"));
+        assert!(state.task_has_draft("B"));
+        reduce(&mut state, Action::SelectTask("A".to_owned()));
+        assert!(state.composer.is_empty());
+        reduce(&mut state, Action::SelectTask("B".to_owned()));
+        assert_eq!(state.composer, "B's draft");
+    }
+
+    #[test]
+    fn reconnect_preserves_all_drafts_but_account_or_runtime_scope_changes_clear_them() {
+        let runtime = |label: &str| Action::RuntimeResolved {
+            codex_binary: repository_path().join("fixture-codex"),
+            codex_home: repository_path().join(label),
+            codex_home_default: false,
+        };
+        let account = |email: &str, plan: &str| Action::AccountLoaded {
+            profile: Some(AccountProfile {
+                kind: AccountKind::ChatGpt,
+                email: Some(email.to_owned()),
+                plan: Some(plan.to_owned()),
+                uses_codex_managed_credentials: None,
+            }),
+            requires_openai_auth: true,
+            usage_limits: Vec::new(),
+            credits: None,
+            rate_limit_reset_credits_available: None,
+            usage_error: None,
+            token_activity: None,
+            token_activity_error: None,
+        };
+        for scope_change in [
+            Action::AccountLoggedOut,
+            account("other@example.com", "Pro"),
+            runtime("fixture-home-b"),
+        ] {
+            let mut state = AppState {
+                connection: ConnectionStatus::Online,
+                ..AppState::default()
+            };
+            reduce(&mut state, runtime("fixture-home-a"));
+            reduce(&mut state, account("one@example.com", "Plus"));
+            reduce(&mut state, Action::TaskCreated(task("A")));
+            reduce(
+                &mut state,
+                Action::ComposerChanged("private draft".to_owned()),
+            );
+            reduce(&mut state, Action::TaskCreated(task("B")));
+            reduce(
+                &mut state,
+                Action::AddComposerAttachments(vec![repository_path().join("draft.md")]),
+            );
+
+            reduce(&mut state, Action::ConnectionLost);
+            reduce(&mut state, runtime("fixture-home-a"));
+            reduce(&mut state, Action::Connected);
+            reduce(&mut state, account("one@example.com", "Pro"));
+            assert!(state.task_has_draft("A"));
+            assert!(state.task_has_draft("B"));
+
+            let composer_generation = state.composer_draft_generation;
+            reduce(&mut state, scope_change);
+            assert!(!state.task_has_draft("A"));
+            assert!(!state.task_has_draft("B"));
+            assert!(state.composer_attachments.is_empty());
+            assert_ne!(state.composer_draft_generation, composer_generation);
+        }
+    }
+
+    #[test]
+    fn parked_chat_drafts_obey_entry_and_byte_budgets() {
+        use super::{MAX_INACTIVE_TASK_DRAFT_BYTES, MAX_INACTIVE_TASK_DRAFTS, TaskDraft};
+
+        for draft_size in [1, MAX_COMPOSER_BYTES] {
+            let mut state = AppState::default();
+            for index in 0..=MAX_INACTIVE_TASK_DRAFTS {
+                reduce(&mut state, Action::TaskCreated(task(&index.to_string())));
+                reduce(&mut state, Action::ComposerChanged("x".repeat(draft_size)));
+            }
+            reduce(&mut state, Action::BeginNewChat);
+            let drafts = &state.task_drafts.entries;
+            assert_eq!(drafts.len() == MAX_INACTIVE_TASK_DRAFTS, draft_size == 1);
+            assert!(
+                drafts.iter().map(TaskDraft::retained_bytes).sum::<usize>()
+                    <= MAX_INACTIVE_TASK_DRAFT_BYTES
+            );
+            assert!(!state.task_has_draft("0"));
+            assert!(state.task_has_draft(&MAX_INACTIVE_TASK_DRAFTS.to_string()));
+
+            // Even the oldest retained draft can be opened when the cache is full.
+            let oldest = drafts
+                .front()
+                .unwrap_or_else(|| panic!("cached draft"))
+                .task_id
+                .clone();
+            reduce(&mut state, Action::TaskCreated(task("departing")));
+            reduce(
+                &mut state,
+                Action::ComposerChanged("don't evict the destination".to_owned()),
+            );
+            reduce(&mut state, Action::SelectTask(oldest));
+            assert_eq!(state.composer.len(), draft_size);
+        }
     }
 
     #[test]
@@ -23602,12 +24537,13 @@ mod tests {
         let composer_draft_generation = state.composer_draft_generation;
         reduce(
             &mut state,
-            Action::ComposerSubmissionFailed {
-                task_id: Some("t1".to_owned()),
-                new_chat_draft_generation: None,
-                composer_draft_generation: Some(composer_draft_generation),
-                prompt: prompt.clone(),
-                message: "failed to start turn".to_owned(),
+            Action::TaskComposerSubmissionFinished {
+                task_id: "t1".to_owned(),
+                composer_draft_generation,
+                failure: Some(super::TaskComposerSubmissionFailure {
+                    prompt: prompt.clone(),
+                    message: "failed to start turn".to_owned(),
+                }),
             },
         );
         assert_eq!(state.composer, prompt.text);
@@ -23620,20 +24556,23 @@ mod tests {
         state.composer.clear();
         state.composer_attachments.clear();
         reduce(&mut state, Action::SelectTask("t2".to_owned()));
-        let composer_draft_generation = state.composer_draft_generation;
         reduce(
             &mut state,
-            Action::ComposerSubmissionFailed {
-                task_id: Some("t1".to_owned()),
-                new_chat_draft_generation: None,
-                composer_draft_generation: Some(composer_draft_generation),
-                prompt,
-                message: "late failure".to_owned(),
+            Action::TaskComposerSubmissionFinished {
+                task_id: "t1".to_owned(),
+                composer_draft_generation,
+                failure: Some(super::TaskComposerSubmissionFailure {
+                    prompt,
+                    message: "late failure".to_owned(),
+                }),
             },
         );
         assert!(state.composer.is_empty());
         assert!(state.composer_attachments.is_empty());
-        assert_eq!(state.status_message.as_deref(), Some("late failure"));
+        assert_eq!(
+            state.status_message.as_deref(),
+            Some("failed to start turn")
+        );
     }
 
     #[test]
@@ -23676,15 +24615,16 @@ mod tests {
 
         reduce(
             &mut state,
-            Action::ComposerSubmissionFailed {
-                task_id: Some("t1".to_owned()),
-                new_chat_draft_generation: None,
-                composer_draft_generation: Some(submission_generation),
-                prompt: RetryableUserMessage {
-                    text: "request A".to_owned(),
-                    attachments: Vec::new(),
-                },
-                message: "failed to start turn".to_owned(),
+            Action::TaskComposerSubmissionFinished {
+                task_id: "t1".to_owned(),
+                composer_draft_generation: submission_generation,
+                failure: Some(super::TaskComposerSubmissionFailure {
+                    prompt: RetryableUserMessage {
+                        text: "request A".to_owned(),
+                        attachments: Vec::new(),
+                    },
+                    message: "failed to start turn".to_owned(),
+                }),
             },
         );
 
@@ -23733,15 +24673,16 @@ mod tests {
 
         reduce(
             &mut state,
-            Action::ComposerSubmissionFailed {
-                task_id: Some("t1".to_owned()),
-                new_chat_draft_generation: None,
-                composer_draft_generation: Some(submission_generation),
-                prompt: RetryableUserMessage {
-                    text: "request A".to_owned(),
-                    attachments: Vec::new(),
-                },
-                message: "failed to start turn".to_owned(),
+            Action::TaskComposerSubmissionFinished {
+                task_id: "t1".to_owned(),
+                composer_draft_generation: submission_generation,
+                failure: Some(super::TaskComposerSubmissionFailure {
+                    prompt: RetryableUserMessage {
+                        text: "request A".to_owned(),
+                        attachments: Vec::new(),
+                    },
+                    message: "failed to start turn".to_owned(),
+                }),
             },
         );
 
@@ -32462,6 +33403,93 @@ mod tests {
         assert!(reduce(&mut state, Action::NavigateBrowserBack).is_empty());
     }
 
+    fn queue_server_requests(state: &mut AppState, task_id: &str) {
+        reduce(
+            state,
+            Action::ApprovalRequested(ApprovalRequest {
+                request_id: format!("approval-{task_id}"),
+                task_id: task_id.to_owned(),
+                turn_id: None,
+                kind: ApprovalKind::DynamicTool,
+                title: "Allow?".to_owned(),
+                detail: String::new(),
+                context: ApprovalContext::DynamicTool,
+            }),
+        );
+        reduce(
+            state,
+            Action::UserInputRequested(UserInputRequest {
+                request_id: format!("input-{task_id}"),
+                task_id: task_id.to_owned(),
+                turn_id: "turn".to_owned(),
+                item_id: "item".to_owned(),
+                auto_resolution_ms: None,
+                questions: vec![UserInputQuestion {
+                    id: "scope".to_owned(),
+                    header: String::new(),
+                    question: "How broad?".to_owned(),
+                    options: Vec::new(),
+                    is_other: true,
+                    is_secret: false,
+                }],
+            }),
+        );
+        reduce(
+            state,
+            Action::McpElicitationRequested(McpElicitation::Url(McpUrlElicitation {
+                request_id: format!("mcp-{task_id}"),
+                task_id: task_id.to_owned(),
+                turn_id: None,
+                server_name: "calendar".to_owned(),
+                elicitation_id: "link".to_owned(),
+                message: "Connect".to_owned(),
+                url: "https://example.com/connect".to_owned(),
+                link_opened: false,
+            })),
+        );
+    }
+
+    #[test]
+    fn server_restart_discards_pending_and_late_requests_from_the_previous_connection() {
+        for action in [Action::ConnectionLost, Action::AccountBedrockLoginAccepted] {
+            let mut state = AppState {
+                connection: ConnectionStatus::Online,
+                ..AppState::default()
+            };
+            if matches!(action, Action::AccountBedrockLoginAccepted) {
+                state.account.auth_operation = AccountAuthOperation::SubmittingBedrock;
+            }
+            queue_server_requests(&mut state, "old");
+            reduce(&mut state, action);
+            // Backpressure can deliver ConnectionLost ahead of already queued requests.
+            queue_server_requests(&mut state, "late");
+            assert!(state.approvals.is_empty());
+            assert!(state.user_input_requests.is_empty());
+            assert!(state.mcp_elicitations.is_empty());
+
+            reduce(&mut state, Action::Connected);
+            queue_server_requests(&mut state, "new");
+            assert_eq!(state.approvals[0].task_id, "new");
+            assert_eq!(state.user_input_requests[0].task_id, "new");
+            assert_eq!(state.mcp_elicitations[0].task_id(), "new");
+        }
+    }
+
+    #[test]
+    fn archiving_a_chat_removes_only_its_server_requests() {
+        let mut state = AppState {
+            connection: ConnectionStatus::Online,
+            tasks: vec![task("first"), task("second")],
+            ..AppState::default()
+        };
+        queue_server_requests(&mut state, "first");
+        queue_server_requests(&mut state, "second");
+        reduce(&mut state, Action::TaskArchived("first".to_owned()));
+        assert_eq!(state.approvals[0].task_id, "second");
+        assert_eq!(state.user_input_requests[0].task_id, "second");
+        assert_eq!(state.mcp_elicitations[0].task_id(), "second");
+    }
+
     #[test]
     fn repeated_connection_loss_queues_only_one_reconnect() {
         let mut state = AppState {
@@ -32582,6 +33610,81 @@ mod tests {
             state.marketplace.apps.first().map(|app| app.id.as_str()),
             Some("calendar")
         );
+    }
+
+    #[test]
+    fn idle_chat_can_compact_again_after_disconnect_during_compaction() {
+        let mut state = AppState {
+            connection: ConnectionStatus::Online,
+            ..AppState::default()
+        };
+        reduce(&mut state, Action::TaskCreated(task("chat")));
+        reduce(&mut state, Action::ComposerChanged("/compact".to_owned()));
+        assert!(matches!(
+            reduce(&mut state, Action::SubmitComposer).as_slice(),
+            [Effect::CompactThread { .. }]
+        ));
+
+        reduce(&mut state, Action::ConnectionLost);
+        reduce(&mut state, Action::Connected);
+        reduce(&mut state, Action::ComposerChanged("/compact".to_owned()));
+        assert!(reduce(&mut state, Action::SubmitComposer).is_empty());
+        let generation = state.timelines["chat"].runtime_generation;
+        reduce(
+            &mut state,
+            Action::TaskRuntimeLoaded {
+                task_id: "chat".to_owned(),
+                generation,
+                active_turn_id: None,
+                active_turn_is_review: false,
+                run_status: Some(TaskRunStatus::Idle),
+            },
+        );
+        assert!(matches!(
+            reduce(&mut state, Action::SubmitComposer).as_slice(),
+            [Effect::CompactThread { task_id }] if task_id == "chat"
+        ));
+    }
+
+    #[test]
+    fn interrupted_background_load_restarts_when_the_chat_is_reopened() {
+        let mut state = AppState {
+            connection: ConnectionStatus::Online,
+            tasks: vec![task("a"), task("b")],
+            ..AppState::default()
+        };
+        reduce(&mut state, Action::SelectTask("a".to_owned()));
+        let generation = state.timelines["a"].generation;
+        reduce(&mut state, Action::SelectTask("b".to_owned()));
+        reduce(&mut state, Action::ConnectionLost);
+        reduce(
+            &mut state,
+            Action::TimelineLoaded {
+                task_id: "a".to_owned(),
+                generation,
+                items: Vec::new(),
+                next_cursor: Some("old-page".to_owned()),
+                append: false,
+            },
+        );
+        reduce(
+            &mut state,
+            Action::GoalLoaded {
+                task_id: "a".to_owned(),
+                goal: None,
+            },
+        );
+        reduce(&mut state, Action::Connected);
+        let effects = reduce(&mut state, Action::SelectTask("a".to_owned()));
+        assert!(effects.iter().any(|effect| matches!(
+            effect,
+            Effect::LoadTimeline { task_id, generation: next, cursor: None }
+                if task_id == "a" && *next > generation
+        )));
+        assert!(state.timelines["a"].next_cursor.is_none());
+        assert!(effects.contains(&Effect::LoadGoal {
+            task_id: "a".to_owned()
+        }));
     }
 
     #[test]

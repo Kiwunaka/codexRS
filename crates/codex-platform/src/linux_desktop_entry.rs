@@ -210,13 +210,15 @@ fn desktop_exec_path(
 }
 
 fn escape_desktop_exec_argument(value: &str) -> String {
+    // The key file parser consumes one escaping layer before Exec parses
+    // quoted arguments. Each Exec backslash must therefore be doubled.
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         if character == '\\' {
-            escaped.push_str(r"\\");
+            escaped.push_str(r"\\\\");
         } else {
             if matches!(character, '"' | '`' | '$') {
-                escaped.push('\\');
+                escaped.push_str(r"\\");
             }
             escaped.push(character);
         }
@@ -340,12 +342,15 @@ mod tests {
     }
 
     #[test]
-    fn desktop_entry_escapes_exec_without_shell_or_field_codes() {
-        let entry = render_desktop_entry(Path::new(r#"/opt/Codex RS/$`"\codexrs"#), None)
+    fn desktop_entry_escapes_both_key_file_and_exec_without_shell_or_field_codes() {
+        let entry = render_desktop_entry(Path::new(r#"/opt/Кодекс RS/$`"\codexrs"#), None)
             .expect("render desktop entry");
         let entry = String::from_utf8(entry).expect("desktop entry is UTF-8");
 
-        assert!(entry.contains("Exec=\"/opt/Codex RS/\\$\\`\\\"\\\\codexrs\"\n"));
+        assert_eq!(
+            entry.lines().find_map(|line| line.strip_prefix("Exec=")),
+            Some(r#""/opt/Кодекс RS/\\$\\`\\"\\\\codexrs""#)
+        );
         assert!(!entry.contains("sh -c"));
         assert!(!entry.contains('%'));
         assert!(matches!(
@@ -367,9 +372,12 @@ mod tests {
         .expect("render desktop entry");
         let entry = String::from_utf8(entry).expect("desktop entry is UTF-8");
 
-        assert!(entry.contains(
-            "Exec=\"/usr/bin/env\" \"CODEX_RS_CODEX_BIN=/opt/Codex CLI/\\$\\`\\\"\\\\codex\" \"/opt/Codex RS/codexrs\"\n"
-        ));
+        assert_eq!(
+            entry.lines().find_map(|line| line.strip_prefix("Exec=")),
+            Some(
+                r#""/usr/bin/env" "CODEX_RS_CODEX_BIN=/opt/Codex CLI/\\$\\`\\"\\\\codex" "/opt/Codex RS/codexrs""#
+            )
+        );
         assert!(!entry.contains("sh -c"));
         assert!(!entry.contains('%'));
         for invalid in [

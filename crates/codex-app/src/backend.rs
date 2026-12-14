@@ -76,12 +76,13 @@ use codex_core::{
     RemoteControlRuntimeStatus, RemoteDevice, RemotePairing, RetryableTurnSubmission,
     RetryableUserMessage, ReviewDelivery as CoreReviewDelivery, ReviewTarget as CoreReviewTarget,
     STANDARD_SERVICE_TIER_ID, ServiceTierOption, SkillCard, SkillScope as CoreSkillScope,
-    StartedImport, TaskRunStatus, TaskSearchResult, TaskSummary, TerminalDockLocation,
-    ThreadGoal as CoreThreadGoal, ThreadGoalStatus as CoreThreadGoalStatus, TimelineCitation,
-    TimelineItem, TimelineKind, TimelineSource, UsageLimitWindow, UserInputAnswers,
-    UserInputOption as CoreUserInputOption, UserInputQuestion as CoreUserInputQuestion,
-    UserInputRequest, appearance_code_theme_supports_variant, computer_app_id_matches,
-    is_appearance_code_theme_id, is_valid_account_daily_usage_date,
+    StartedImport, TaskComposerSubmissionFailure, TaskRunStatus, TaskSearchResult, TaskSummary,
+    TerminalDockLocation, ThreadGoal as CoreThreadGoal, ThreadGoalStatus as CoreThreadGoalStatus,
+    TimelineCitation, TimelineItem, TimelineKind, TimelineSource, UsageLimitWindow,
+    UserInputAnswers, UserInputOption as CoreUserInputOption,
+    UserInputQuestion as CoreUserInputQuestion, UserInputRequest,
+    appearance_code_theme_supports_variant, computer_app_id_matches, is_appearance_code_theme_id,
+    is_valid_account_daily_usage_date,
 };
 use codex_platform::{
     AppServerConfig, AppServerConnection, AppServerError, AppServerEvent, ArtifactFileKind,
@@ -1370,21 +1371,26 @@ enum BackendCommand {
 enum PendingApproval {
     Command {
         id: Value,
+        task_id: String,
         proposed_execpolicy_amendment: Option<Vec<String>>,
         proposed_network_policy_amendment: Option<CoreNetworkPolicyAmendment>,
     },
     FileChange {
         id: Value,
+        task_id: String,
     },
     Permissions {
         id: Value,
+        task_id: String,
         permissions: PermissionProfile,
     },
     McpElicitation {
         id: Value,
+        task_id: String,
     },
     UserInput {
         id: Value,
+        task_id: String,
     },
     ComputerUse {
         id: Value,
@@ -2426,12 +2432,19 @@ impl Backend {
         })
     }
 
-    pub fn send(&self, effect: Effect) -> Result<(), &'static str> {
+    pub fn send(&self, effect: Effect) -> Result<(), (&'static str, Box<Effect>)> {
         self.commands
             .try_send(BackendCommand::Run(Box::new(effect)))
-            .map_err(|error| match error {
-                crossbeam_channel::TrySendError::Full(_) => "backend command queue is full",
-                crossbeam_channel::TrySendError::Disconnected(_) => "backend is disconnected",
+            .map_err(|error| {
+                let message = if error.is_full() {
+                    "backend command queue is full"
+                } else {
+                    "backend is disconnected"
+                };
+                let BackendCommand::Run(effect) = error.into_inner() else {
+                    unreachable!("send only enqueues Run commands");
+                };
+                (message, effect)
             })
     }
 
@@ -3916,10 +3929,12 @@ fn handle_computer_use_interruption(
             emit(
                 events,
                 Action::TurnInterruptFailed {
-                    task_id: turn.thread_id.clone(),
+                    task_id: turn.thread_id,
+                    turn_id: turn.turn_id,
                     message: format!("failed to stop Computer Use after physical Escape: {error}"),
                 },
             );
+            return;
         }
     }
     emit(
@@ -5365,7 +5380,14 @@ fn run_effect(
                     message: "app-server is unavailable".to_owned(),
                 },
             ),
-            _ => emit(events, Action::ConnectionLost),
+            effect => {
+                if let Some(failure) =
+                    rejected_task_submission(effect, "App server is unavailable.")
+                {
+                    emit(events, failure);
+                }
+                emit(events, Action::ConnectionLost);
+            }
         }
         return;
     };
@@ -7528,6 +7550,16 @@ fn run_effect(
                 retryable_turns,
             ) {
                 Ok(()) => {
+                    if goal_objective.is_none() {
+                        emit(
+                            events,
+                            Action::TaskComposerSubmissionFinished {
+                                task_id: goal_task_id.clone(),
+                                composer_draft_generation,
+                                failure: None,
+                            },
+                        );
+                    }
                     if let Some(objective) = goal_objective {
                         match app_server.set_thread_goal(ThreadGoalSetParams {
                             thread_id: goal_task_id.clone(),
@@ -7573,12 +7605,13 @@ fn run_effect(
                     } else {
                         emit(
                             events,
-                            Action::ComposerSubmissionFailed {
-                                task_id: Some(goal_task_id),
-                                new_chat_draft_generation: None,
-                                composer_draft_generation: Some(composer_draft_generation),
-                                prompt,
-                                message: format!("failed to start turn: {error}"),
+                            Action::TaskComposerSubmissionFinished {
+                                task_id: goal_task_id,
+                                composer_draft_generation,
+                                failure: Some(TaskComposerSubmissionFailure {
+                                    prompt,
+                                    message: format!("failed to start turn: {error}"),
+                                }),
                             },
                         );
                     }
@@ -7603,20 +7636,29 @@ fn run_effect(
                     emit(
                         events,
                         Action::TurnSteerRecorded {
-                            task_id,
+                            task_id: task_id.clone(),
                             turn_id: expected_turn_id,
                             message,
+                        },
+                    );
+                    emit(
+                        events,
+                        Action::TaskComposerSubmissionFinished {
+                            task_id,
+                            composer_draft_generation,
+                            failure: None,
                         },
                     );
                 }
                 Err(error) => emit(
                     events,
-                    Action::ComposerSubmissionFailed {
-                        task_id: Some(task_id),
-                        new_chat_draft_generation: None,
-                        composer_draft_generation: Some(composer_draft_generation),
-                        prompt: message,
-                        message: format!("failed to steer turn: {error}"),
+                    Action::TaskComposerSubmissionFinished {
+                        task_id,
+                        composer_draft_generation,
+                        failure: Some(TaskComposerSubmissionFailure {
+                            prompt: message,
+                            message: format!("failed to steer turn: {error}"),
+                        }),
                     },
                 ),
             }
@@ -7627,12 +7669,13 @@ fn run_effect(
             }
             if let Err(error) = app_server.interrupt_turn(TurnInterruptParams {
                 thread_id: task_id.clone(),
-                turn_id,
+                turn_id: turn_id.clone(),
             }) {
                 emit(
                     events,
                     Action::TurnInterruptFailed {
                         task_id,
+                        turn_id,
                         message: format!("failed to stop turn: {error}"),
                     },
                 );
@@ -12632,6 +12675,10 @@ fn handle_app_server_event_with_browser_permissions(
 ) -> bool {
     match event {
         AppServerEvent::Notification { method, params } => {
+            if method == "serverRequest/resolved" {
+                dismiss_resolved_request(&params, pending_approvals, events);
+                return false;
+            }
             handle_notification(&method, params, events)
         }
         AppServerEvent::Request { id, method, params } => {
@@ -12725,7 +12772,13 @@ fn handle_app_server_event_with_browser_permissions(
                     }
                     match map_user_input_request(request_id.clone(), params) {
                         Ok(request) => {
-                            pending_approvals.insert(request_id, PendingApproval::UserInput { id });
+                            pending_approvals.insert(
+                                request_id,
+                                PendingApproval::UserInput {
+                                    id,
+                                    task_id: request.task_id.clone(),
+                                },
+                            );
                             emit(events, Action::UserInputRequested(request));
                         }
                         Err(()) => {
@@ -12791,8 +12844,13 @@ fn handle_app_server_event_with_browser_permissions(
                                     McpElicitation::Url(_) | McpElicitation::Form(_) => {}
                                 }
                             }
-                            pending_approvals
-                                .insert(request_id, PendingApproval::McpElicitation { id });
+                            pending_approvals.insert(
+                                request_id,
+                                PendingApproval::McpElicitation {
+                                    id,
+                                    task_id: request.task_id().to_owned(),
+                                },
+                            );
                             emit(events, Action::McpElicitationRequested(request));
                         }
                         Err(McpElicitationMapError::Invalid) => {
@@ -12843,6 +12901,43 @@ fn handle_app_server_event_with_browser_permissions(
             false
         }
     }
+}
+
+fn dismiss_resolved_request(
+    params: &Value,
+    pending: &mut HashMap<String, PendingApproval>,
+    events: &dyn ActionEmitter,
+) {
+    let (Some(task_id), Some(wire_id)) = (
+        params.get("threadId").and_then(Value::as_str),
+        params.get("requestId"),
+    ) else {
+        return;
+    };
+    // Match the exact JSON-RPC ID and its owning thread, not a stringified or
+    // truncated value from a notification. The pending map is bounded.
+    let Some(request_id) = pending.iter().find_map(|(key, request)| {
+        let (owner, id) = match request {
+            PendingApproval::Command { task_id, id, .. }
+            | PendingApproval::FileChange { task_id, id }
+            | PendingApproval::Permissions { task_id, id, .. }
+            | PendingApproval::McpElicitation { task_id, id }
+            | PendingApproval::UserInput { task_id, id } => (task_id, id),
+            PendingApproval::ComputerUse { params, id, .. }
+            | PendingApproval::ComputerUseLaunch { params, id, .. } => (&params.thread_id, id),
+        };
+        (owner == task_id && id == wire_id).then(|| key.clone())
+    }) else {
+        return;
+    };
+    pending.remove(&request_id);
+    emit(
+        events,
+        Action::ServerRequestResolved {
+            task_id: task_id.to_owned(),
+            request_id,
+        },
+    );
 }
 
 fn handle_notification(method: &str, params: Value, events: &dyn ActionEmitter) -> bool {
@@ -13232,6 +13327,7 @@ fn respond_to_approval(
             id,
             proposed_execpolicy_amendment,
             proposed_network_policy_amendment,
+            ..
         } => {
             let response = match decision {
                 ApprovalDecision::Accept => Some(CommandExecutionApprovalDecision::Value(
@@ -13297,7 +13393,7 @@ fn respond_to_approval(
                 );
             }
         }
-        PendingApproval::FileChange { id } => {
+        PendingApproval::FileChange { id, .. } => {
             let response = match decision {
                 ApprovalDecision::Accept => Some(FileChangeApprovalDecision::Accept),
                 ApprovalDecision::Decline => Some(FileChangeApprovalDecision::Decline),
@@ -13331,7 +13427,9 @@ fn respond_to_approval(
                 );
             }
         }
-        PendingApproval::Permissions { id, permissions } => {
+        PendingApproval::Permissions {
+            id, permissions, ..
+        } => {
             let (permissions, scope) = match decision {
                 ApprovalDecision::Accept => (permissions, PermissionGrantScope::Turn),
                 ApprovalDecision::AcceptForSession => (permissions, PermissionGrantScope::Session),
@@ -13377,8 +13475,8 @@ fn respond_to_approval(
                 );
             }
         }
-        PendingApproval::McpElicitation { id } => {
-            pending_approvals.insert(request_id, PendingApproval::McpElicitation { id });
+        PendingApproval::McpElicitation { .. } => {
+            pending_approvals.insert(request_id, pending);
             emit(
                 events,
                 Action::SetStatus(
@@ -13386,8 +13484,8 @@ fn respond_to_approval(
                 ),
             );
         }
-        PendingApproval::UserInput { id } => {
-            pending_approvals.insert(request_id, PendingApproval::UserInput { id });
+        PendingApproval::UserInput { .. } => {
+            pending_approvals.insert(request_id, pending);
             emit(
                 events,
                 Action::SetStatus(
@@ -13581,6 +13679,35 @@ fn respond_to_approval(
     }
 }
 
+pub(crate) fn rejected_task_submission(effect: Effect, message: &str) -> Option<Action> {
+    let (task_id, composer_draft_generation, text, attachments) = match effect {
+        Effect::StartTurn {
+            task_id,
+            composer_draft_generation,
+            text,
+            attachments,
+            goal_objective: None,
+            ..
+        }
+        | Effect::SteerTurn {
+            task_id,
+            composer_draft_generation,
+            text,
+            attachments,
+            ..
+        } => (task_id, composer_draft_generation, text, attachments),
+        _ => return None,
+    };
+    Some(Action::TaskComposerSubmissionFinished {
+        task_id,
+        composer_draft_generation,
+        failure: Some(TaskComposerSubmissionFailure {
+            prompt: RetryableUserMessage { text, attachments },
+            message: message.to_owned(),
+        }),
+    })
+}
+
 fn create_task_failure_action(
     prompt: RetryableUserMessage,
     new_chat_draft_generation: u64,
@@ -13628,7 +13755,7 @@ fn respond_to_user_input(
     let Some(pending) = pending_approvals.remove(&request_id) else {
         return;
     };
-    let PendingApproval::UserInput { id } = pending else {
+    let PendingApproval::UserInput { id, .. } = pending else {
         pending_approvals.insert(request_id, pending);
         emit(
             events,
@@ -13658,7 +13785,10 @@ fn restore_user_input_after_response_failure(
 ) {
     pending_approvals.insert(
         request.request_id.clone(),
-        PendingApproval::UserInput { id },
+        PendingApproval::UserInput {
+            id,
+            task_id: request.task_id.clone(),
+        },
     );
     emit(events, Action::UserInputRequested(request));
     emit(events, Action::SetStatus(message));
@@ -13718,7 +13848,7 @@ fn respond_to_mcp_elicitation(
     let Some(pending) = pending_approvals.remove(&request_id) else {
         return;
     };
-    let PendingApproval::McpElicitation { id } = pending else {
+    let PendingApproval::McpElicitation { id, .. } = pending else {
         pending_approvals.insert(request_id, pending);
         emit(
             events,
@@ -13762,7 +13892,7 @@ fn respond_to_browser_origin_elicitation(
     let Some(pending) = pending_approvals.remove(&request_id) else {
         return;
     };
-    let PendingApproval::McpElicitation { id } = pending else {
+    let PendingApproval::McpElicitation { id, .. } = pending else {
         pending_approvals.insert(request_id, pending);
         emit(
             events,
@@ -13829,7 +13959,7 @@ fn respond_to_browser_resource_elicitation(
     let Some(pending) = pending_approvals.remove(&request_id) else {
         return;
     };
-    let PendingApproval::McpElicitation { id } = pending else {
+    let PendingApproval::McpElicitation { id, .. } = pending else {
         pending_approvals.insert(request_id, pending);
         emit(
             events,
@@ -13861,7 +13991,10 @@ fn restore_mcp_elicitation_after_response_failure(
 ) {
     pending_approvals.insert(
         request.request_id().to_owned(),
-        PendingApproval::McpElicitation { id },
+        PendingApproval::McpElicitation {
+            id,
+            task_id: request.task_id().to_owned(),
+        },
     );
     emit(events, Action::McpElicitationRequested(request));
     emit(events, Action::SetStatus(message));
@@ -16315,7 +16448,7 @@ fn map_app_server_approval(
             };
             let request = ApprovalRequest {
                 request_id,
-                task_id: params.thread_id,
+                task_id: params.thread_id.clone(),
                 turn_id: Some(params.turn_id),
                 kind: ApprovalKind::Command,
                 title: "Allow ChatGPT to run this command?".to_owned(),
@@ -16333,6 +16466,7 @@ fn map_app_server_approval(
                 request,
                 PendingApproval::Command {
                     id,
+                    task_id: params.thread_id,
                     proposed_execpolicy_amendment,
                     proposed_network_policy_amendment,
                 },
@@ -16356,7 +16490,7 @@ fn map_app_server_approval(
             Ok((
                 ApprovalRequest {
                     request_id,
-                    task_id: params.thread_id,
+                    task_id: params.thread_id.clone(),
                     turn_id: Some(params.turn_id),
                     kind: ApprovalKind::FileChange,
                     title: "Allow ChatGPT to edit the following files?".to_owned(),
@@ -16367,7 +16501,10 @@ fn map_app_server_approval(
                         reason: params.reason,
                     }),
                 },
-                PendingApproval::FileChange { id },
+                PendingApproval::FileChange {
+                    id,
+                    task_id: params.thread_id,
+                },
             ))
         }
         "item/permissions/requestApproval" => {
@@ -16387,7 +16524,7 @@ fn map_app_server_approval(
             Ok((
                 ApprovalRequest {
                     request_id,
-                    task_id: params.thread_id,
+                    task_id: params.thread_id.clone(),
                     turn_id: Some(params.turn_id),
                     kind: ApprovalKind::Permissions,
                     title,
@@ -16401,6 +16538,7 @@ fn map_app_server_approval(
                 },
                 PendingApproval::Permissions {
                     id,
+                    task_id: params.thread_id,
                     permissions: params.permissions,
                 },
             ))
@@ -17153,6 +17291,58 @@ mod tests {
         computer_use_dynamic_tools_for_platform_with_available,
         computer_use_tool_supported_on_platform,
     };
+
+    #[test]
+    fn a_rejected_backend_enqueue_keeps_the_owning_chat_and_prompt() {
+        for disconnected in [false, true] {
+            let (commands, receiver) = bounded(0);
+            let _receiver = (!disconnected).then_some(receiver);
+            let (_sender, events) = bounded(1);
+            let backend = Backend {
+                commands,
+                events,
+                backpressure: Arc::default(),
+                shutdown_requested: Arc::default(),
+                thread: None,
+            };
+            let attachment = ComposerAttachment {
+                path: PathBuf::from("attached.md"),
+                name: "attached.md".to_owned(),
+                kind: ComposerAttachmentKind::Mention,
+            };
+            let effect = Effect::SteerTurn {
+                task_id: "a".to_owned(),
+                composer_draft_generation: 42,
+                expected_turn_id: "t".to_owned(),
+                text: "retry me".to_owned(),
+                attachments: vec![attachment.clone()],
+            };
+
+            let Err((message, rejected)) = backend.send(effect) else {
+                panic!("the backend queue has no waiting receiver");
+            };
+            assert_eq!(
+                message,
+                if disconnected {
+                    "backend is disconnected"
+                } else {
+                    "backend command queue is full"
+                }
+            );
+            let Some(Action::TaskComposerSubmissionFinished {
+                task_id,
+                composer_draft_generation,
+                failure: Some(failure),
+            }) = super::rejected_task_submission(*rejected, message)
+            else {
+                panic!("the unsent prompt must be returned as a chat submission failure");
+            };
+            assert_eq!(task_id, "a");
+            assert_eq!(composer_draft_generation, 42);
+            assert_eq!(failure.prompt.text, "retry me");
+            assert_eq!(failure.prompt.attachments, [attachment]);
+        }
+    }
 
     #[test]
     fn shutdown_request_outranks_a_full_backend_command_queue() {
@@ -18624,6 +18814,48 @@ mod tests {
     }
 
     #[test]
+    fn resolved_server_requests_are_thread_scoped_typed_and_idempotent() {
+        let (events, received) = bounded(4);
+        let mut pending = HashMap::from([
+            (
+                "7".to_owned(),
+                PendingApproval::UserInput {
+                    task_id: "a".to_owned(),
+                    id: json!(7),
+                },
+            ),
+            (
+                r#""7""#.to_owned(),
+                PendingApproval::McpElicitation {
+                    task_id: "a".to_owned(),
+                    id: json!("7"),
+                },
+            ),
+        ]);
+        for params in [
+            json!({"threadId": "b", "requestId": 7}),
+            json!({"threadId": "a", "requestId": null}),
+            json!({"requestId": 7}),
+        ] {
+            super::dismiss_resolved_request(&params, &mut pending, &events);
+        }
+        assert!(received.is_empty());
+        assert_eq!(pending.len(), 2);
+
+        let resolved = json!({"threadId": "a", "requestId": 7});
+        super::dismiss_resolved_request(&resolved, &mut pending, &events);
+        super::dismiss_resolved_request(&resolved, &mut pending, &events);
+        assert!(
+            matches!(received.try_recv(), Ok(Action::ServerRequestResolved {
+            task_id, request_id
+        }) if task_id == "a" && request_id == "7")
+        );
+        assert!(received.is_empty());
+        assert_eq!(pending.len(), 1);
+        assert!(pending.contains_key(r#""7""#));
+    }
+
+    #[test]
     fn response_write_failure_restores_standard_approval_and_structured_input() {
         let (events, received) = bounded(4);
         let approval = ApprovalRequest {
@@ -18644,7 +18876,10 @@ mod tests {
         };
         let mut pending = HashMap::from([(
             approval.request_id.clone(),
-            PendingApproval::FileChange { id: json!(1) },
+            PendingApproval::FileChange {
+                id: json!(1),
+                task_id: approval.task_id.clone(),
+            },
         )]);
         let Some(pending_approval) = pending.remove(&approval.request_id) else {
             panic!("pending approval disappeared");
@@ -18769,7 +19004,7 @@ mod tests {
 
         assert!(matches!(
             pending.get("mcp-form-1"),
-            Some(PendingApproval::McpElicitation { id }) if id == &json!(3)
+            Some(PendingApproval::McpElicitation { id, .. }) if id == &json!(3)
         ));
         let Ok(form_action) = received.recv() else {
             panic!("MCP form restoration action was not emitted");
@@ -18806,7 +19041,7 @@ mod tests {
 
         assert!(matches!(
             pending.get("browser-origin-1"),
-            Some(PendingApproval::McpElicitation { id }) if id == &json!(4)
+            Some(PendingApproval::McpElicitation { id, .. }) if id == &json!(4)
         ));
         let Ok(browser_action) = received.recv() else {
             panic!("Browser request restoration action was not emitted");

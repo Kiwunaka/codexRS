@@ -627,6 +627,11 @@ impl InputState {
         cx.notify();
     }
 
+    /// Clear undo and redo when this input is reused for a different document.
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     /// Insert text at the current cursor position.
     ///
     /// And the cursor will be moved to the end of inserted text.
@@ -2174,5 +2179,36 @@ impl Render for InputState {
             .children(self.diagnostic_popover.clone())
             .children(self.context_menu.as_ref().map(|menu| menu.render()))
             .children(self.hover_popover.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn clear_history_blocks_undo_from_another_document(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            input.update(cx, |input, cx| {
+                input.set_value("draft A", window, cx);
+                input.insert("!", window, cx);
+                input.undo(&Undo, window, cx);
+                assert_eq!(input.value().as_str(), "draft A");
+                input.redo(&Redo, window, cx);
+                assert_eq!(input.value().as_str(), "draft A!");
+                input.undo(&Undo, window, cx);
+                input.set_value("draft B", window, cx);
+                input.clear_history();
+
+                input.redo(&Redo, window, cx);
+                assert_eq!(input.value().as_str(), "draft B");
+                input.undo(&Undo, window, cx);
+                assert_eq!(input.value().as_str(), "draft B");
+                assert!(input.history.undos().is_empty());
+                assert!(input.history.redos().is_empty());
+            });
+        });
     }
 }
