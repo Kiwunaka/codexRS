@@ -165,6 +165,28 @@ text, input, launch, persistent app approvals, overlay, or interruption
 monitoring. Pure Wayland without XWayland remains unavailable; a portal-backed
 selection path is future work.
 
+## Verify a local Codex CLI before packaging
+
+Set `CODEX_RS_CODEX_BIN` to the absolute path of the native Codex executable
+(`codex.exe` on Windows, not an npm shim). From the repository root run:
+
+```text
+cargo test --locked --workspace --test app_server_restore -- --ignored --test-threads=1
+```
+
+These opt-in checks use the same supervised Rust connection as the desktop
+client. Each creates a fresh temporary Codex home, creates and names a thread,
+stops the app-server, then checks the ID and name through `thread/read` in a
+new process. They do not start a model turn or read live history.
+
+- `cold_read_after_app_server_restart` checks metadata with no workspace
+  access. It requires a CLI that supports `environments: []`.
+- `resume_workspace_after_app_server_restart` also requires a functioning
+  local sandbox and a successful `thread/resume` with bounded history.
+
+Report these separately: a metadata pass does not prove workspace recovery,
+model connectivity, desktop interaction, or persistence of unsent drafts.
+
 ## Runtime directories
 
 The two data boundaries are independent:

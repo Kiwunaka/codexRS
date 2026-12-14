@@ -5,6 +5,13 @@ All notable changes to codexRS are documented here. The project follows
 
 ## [Unreleased]
 
+### Added
+
+- Switch between existing chats without losing unsent text or attachments. The
+  sidebar and chat search mark them as **Draft**. Drafts stay in memory for the
+  current session only, with up to 20 inactive chats and a shared 2 MiB budget.
+  Switching chats never sends a draft.
+
 ## [0.1.0-rc.12] - 2026-08-03
 
 ### Added

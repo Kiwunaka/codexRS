@@ -2109,7 +2109,8 @@ fn app_server_event_requires_delivery(event: &AppServerEvent) -> bool {
 fn notification_method_requires_resync(method: &str) -> bool {
     matches!(
         method,
-        "turn/started"
+        "serverRequest/resolved"
+            | "turn/started"
             | "item/started"
             | "item/agentMessage/delta"
             | "item/plan/delta"
@@ -2634,6 +2635,7 @@ mod tests {
     #[test]
     fn semantic_notifications_require_resync_if_delivery_fails() {
         for method in [
+            "serverRequest/resolved",
             "turn/started",
             "item/started",
             "item/agentMessage/delta",

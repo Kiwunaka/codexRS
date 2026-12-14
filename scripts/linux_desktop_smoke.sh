@@ -35,13 +35,41 @@ env -u WAYLAND_DISPLAY -u ZED_HEADLESS \
   CODEX_RS_CODEX_BIN=/bin/false \
   LIBGL_ALWAYS_SOFTWARE=1 \
   xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24 -nolisten tcp" \
-  timeout --signal=TERM --kill-after=5s 15s "$binary" \
-  >"$log_file" 2>&1
+  timeout --signal=TERM --kill-after=5s 20s bash -s -- "$binary" \
+  >"$log_file" 2>&1 <<'SMOKE'
+set -euo pipefail
+
+# A timeout alone cannot distinguish a working window from a hung process
+# or an application that exits immediately with timeout's own status (124).
+"$1" &
+app=$!
+sleep 15 &
+timer=$!
+status=0
+wait -n -p finished "$app" "$timer" || status=$?
+if [[ $finished == "$app" ]]; then
+  kill "$timer" 2>/dev/null || true
+  wait "$timer" || true
+  echo "Linux desktop smoke exited during startup (status $status)" >&2
+  exit 1
+fi
+
+# GPUI sets both WM_CLASS and _NET_WM_PID. Do not accept a window from another process.
+result=0
+if ! owner=$(xdotool search --onlyvisible --limit 1 --class '^com[.]codexrs[.]CodexRS$' getwindowpid) ||
+  [[ $owner != "$app" ]]; then
+  echo "Linux desktop smoke found no visible codexRS window" >&2
+  result=1
+fi
+kill -TERM "$app"
+wait "$app" || [[ $? -eq 143 ]]
+exit "$result"
+SMOKE
 status=$?
 set -e
 
-if [[ $status -ne 124 ]]; then
-  echo "Linux desktop smoke exited before the expected timeout (status $status)" >&2
+if [[ $status -ne 0 ]]; then
+  echo "Linux desktop smoke failed (status $status)" >&2
   tail -c 16384 "$log_file" >&2
   exit 1
 fi

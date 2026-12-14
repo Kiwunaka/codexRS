@@ -75,7 +75,12 @@ jobs:
             mesa-vulkan-drivers \
             pkg-config \
             xauth \
+            xdotool \
             xvfb
+
+      - name: Linux desktop smoke regression tests
+        if: runner.os == 'Linux'
+        run: bash scripts/test_linux_desktop_smoke.sh
 
       - name: Toolchain
         run: rustup show active-toolchain
